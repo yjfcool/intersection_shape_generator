@@ -229,9 +229,9 @@ enum class GroupRole { Entry, Exit };
 /// Unknown/Straight 才以端点几何方位作为 U-turn 兜底判断。
 enum class ConnTurnType { Unknown = 0, TurnLeft = 1, UTurnLeft = 2, Straight = 3, TurnRight = 4, UTurnRight = 5 };
 
-enum class MotorLaneType { MotorLane = 0, NonMotorLane = 1 }; //机动车道、非机动车道
+enum class MotorLaneType { NonMotorLane = 0, MotorLane = 1 }; //非机动车道、机动车道
 
-enum class MotorLogicType { MotorLogic = 0, NonMotorLogic = 1 }; //挂接逻辑类型：机动挂接逻辑、非机动挂接逻辑
+enum class MotorLogicType { NonMotorLogic = 0, MotorLogic = 1 }; //挂接逻辑类型：非机动挂接逻辑、机动挂接逻辑
 
 /// 车道边线：车道左右侧边界线，可被相邻车道共享
 struct LaneEdge {
@@ -249,7 +249,8 @@ struct Lane {
     LaneId id;
     LaneEdgeId left_edge_id;
     LaneEdgeId right_edge_id;
-    bool motoway = true;      ///< 是否为机动车道
+    MotorLaneType motor_lane = MotorLaneType::MotorLane;      ///< 是否为机动车道
+    int lane_type = 0;      ///< 车道类型
     double width = 3.5;       ///< 车道宽度（米）
     LineString2d geometry;    ///< 车道中心线，进入车道末点为路口端点，退出车道首点为路口端点
     AttrMap attrs;  ///< CON_NUM:提右车道
@@ -276,10 +277,10 @@ struct Connectivity {
     LaneGroupId enterGroupId;
     LaneGroupId exitGroupId;
 
-    LineString2d geometry;  ///< 固有形态（可选）：通常为已生成好的特定形态曲线非空（坐标数>=2）时除穿障必须避障可重新生成外，
-                            ///  其他场景不能修改固有形态；同簇非交约束和避障时都需要额外考虑此固有形态影响
-    MotorLaneType lane_type = MotorLaneType::MotorLane;
-    bool fixed_shape = false;
+    LineString2d geometry;  ///< 可选输入形态；只有fixed_shape=1且至少两个点时才进入固定保留判断。
+                            ///  fixed_shape=0时按挂接规则重新生成，不因历史点列非空获得形态保护。
+    MotorLaneType motor_lane = MotorLaneType::MotorLane;
+    bool fixed_shape = false;  ///< 显式固定形态标志；仍受既有物理安全、同簇与掉头强形态规则制约。
 };
 
 /// 障碍物（带缓冲多边形）
@@ -351,8 +352,8 @@ struct ConnectivityCurve {
 
     LaneEdgeId left_edge_id = "";
     LaneEdgeId right_edge_id = "";
-    MotorLaneType lane_type = MotorLaneType::MotorLane;
-    MotorLogicType logic_type = MotorLogicType::MotorLogic;//非机动车道可能按机动挂接逻辑处理
+    MotorLaneType motor_lane = MotorLaneType::MotorLane;
+    MotorLogicType motor_logic = MotorLogicType::MotorLogic;//非机动车道可能按机动挂接逻辑处理
     bool fixed_shape = false;
     bool update_shape = true; //形态更新标识
 };

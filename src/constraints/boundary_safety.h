@@ -278,13 +278,17 @@ inline Vec2d boundarySafetyCenter(const IntersectionInput& input) {
 inline std::vector<BoundarySafetySegment> buildBoundarySafetySegments(
         const std::vector<Boundary>& boundaries, const Vec2d& center,
         const std::vector<std::vector<bool>>* /*exempt_masks*/ = nullptr,
-        const Polygon2d* fence_outline = nullptr) {
+        const Polygon2d* fence_outline = nullptr,
+        const std::vector<Lane>* road_lanes = nullptr) {
     auto endpointTouchesOtherBoundary = [&](size_t boundary_index,
                                              const Vec2d& point) {
         constexpr double kJunctionTolerance = 1e-3;
         for (size_t other_index = 0; other_index < boundaries.size(); ++other_index) {
             if (other_index == boundary_index)
                 continue;
+            // 车道开口横断面是新增禁穿门禁，不是原RoadEdge链的延伸见证。
+            // 不能因追加横断面而关闭原道路边缘的中心侧安全判定。
+            if (boundaries[other_index].id.compare(0,11,"lane_mouth:")==0) continue;
             const auto& other_points = boundaries[other_index].geometry.points;
             for (int i = 0; i + 1 < (int)other_points.size(); ++i) {
                 if (pointToSegment(point, other_points[i], other_points[i + 1]).first <=
@@ -302,8 +306,6 @@ inline std::vector<BoundarySafetySegment> buildBoundarySafetySegments(
         const bool duplicate_fence_outline =
             roadEdgeDuplicatesFenceOutline(bnd, fence_outline);
         std::vector<BoundarySafetySegment> boundary_segments;
-        bool has_pos_center_side = false;
-        bool has_neg_center_side = false;
         std::vector<double> stations(pts.size(), 0.0);
         for (std::size_t i = 1; i < pts.size(); ++i)
             stations[i] = stations[i - 1] + (pts[i] - pts[i - 1]).norm();
@@ -327,12 +329,6 @@ inline std::vector<BoundarySafetySegment> buildBoundarySafetySegments(
                 (endpointTouchesOtherBoundary(bi, seg.a) ||
                  endpointTouchesOtherBoundary(bi, seg.b));
             seg.center_side_reliable = !duplicate_fence_outline && !chain_junction;
-            // 中心侧可靠性必须在完整折线上统计，豁免段只是不参与判违，
-            // 不能改变该 boundary 的中心侧一致性结论。
-            if (seg.road_edge && seg.center_signed > 1e-6)
-                has_pos_center_side = true;
-            if (seg.road_edge && seg.center_signed < -1e-6)
-                has_neg_center_side = true;
             seg.a_is_boundary_endpoint = (i == 0);
             seg.b_is_boundary_endpoint = (i + 1 == (int)pts.size() - 1);
             seg.boundary_front = pts.front();
@@ -341,12 +337,50 @@ inline std::vector<BoundarySafetySegment> buildBoundarySafetySegments(
             seg.distance_to_back = stations.back() - stations[i + 1];
             boundary_segments.push_back(seg);
         }
-        bool reliable = !(bnd.type == Boundary::Type::RoadEdge &&
-                          has_pos_center_side && has_neg_center_side);
-        for (auto& seg : boundary_segments) {
-            seg.center_side_reliable = seg.center_side_reliable && reliable;
-            segments.push_back(seg);
+        // 凹形连续 RoadEdge 的不同段可能把全局中心分到两侧；靠近真实
+        // 车道的开口段应以局部车道为行驶侧依据。仅在中心侧沿整条边发生反号、
+        // 且附近平行车道提供单侧明确见证时校正；两侧均有近车道则保留原推断。
+        // 这里只校正侧向参考，真实线段接触、端点规则及净距判定不变。
+        bool positive = false, negative = false;
+        for (const auto& seg : boundary_segments) {
+            positive = positive || seg.center_signed > 1e-6;
+            negative = negative || seg.center_signed < -1e-6;
         }
+        if (positive && negative && road_lanes && bnd.type == Boundary::Type::RoadEdge)
+            for (auto& seg : boundary_segments) {
+                if (!seg.center_side_reliable || seg.len < 2.0) continue;
+                const Vec2d axis = (seg.b - seg.a) / seg.len;
+                const Vec2d midpoint = 0.5 * (seg.a + seg.b);
+                double nearest[2] = {1e18, 1e18};
+                double nearest_width[2] = {0.0, 0.0};
+                for (const auto& lane : *road_lanes)
+                    for (std::size_t k = 1; k < lane.geometry.points.size(); ++k) {
+                        const Vec2d a = lane.geometry.points[k - 1];
+                        const Vec2d b = lane.geometry.points[k];
+                        const Vec2d direction = b - a;
+                        if (direction.norm() < 1e-8 ||
+                            std::abs(direction.normalized().dot(axis)) < 0.85) continue;
+                        const auto distance = pointToSegment(midpoint, a, b);
+                        const double width = std::max(0.5, lane.width);
+                        if (distance.first > std::max(3.0, 2.0 * width)) continue;
+                        const Vec2d witness = a + std::max(0.0, std::min(1.0,
+                            (midpoint - a).dot(direction) / direction.squaredNorm())) * direction;
+                        const double side = cross2d(axis, witness - seg.a);
+                        if (std::abs(side) < 0.05) continue;
+                        const int sign = side > 0 ? 1 : 0;
+                        if (distance.first < nearest[sign]) {
+                            nearest[sign] = distance.first;
+                            nearest_width[sign] = width;
+                        }
+                    }
+                const int side = nearest[1] < nearest[0] ? 1 : 0;
+                if (nearest[side] < 1e17 &&
+                    nearest[1 - side] > nearest[side] + 0.5 * nearest_width[side])
+                    seg.center_signed = (side ? 1.0 : -1.0) *
+                        std::max(1e-6, std::abs(seg.center_signed));
+            }
+        for (auto& seg : boundary_segments)
+            segments.push_back(seg);
     }
     return segments;
 }
@@ -400,9 +434,7 @@ template <typename SkipFn>
 inline double roadEdgeOutsidePenaltyWithSkip(
         const Vec2d& pt, const std::vector<BoundarySafetySegment>& segments,
         double tol, double max_influence_dist, SkipFn&& skip) {
-    const BoundarySafetySegment* best = nullptr;
-    double best_dist = std::numeric_limits<double>::infinity();
-    double best_signed = 0.0;
+    double max_penalty = 0.0;
     for (const auto& seg : segments) {
         if (skip(seg) || !seg.road_edge || !seg.center_side_reliable ||
             std::abs(seg.center_signed) < 1e-6)
@@ -431,16 +463,12 @@ inline double roadEdgeOutsidePenaltyWithSkip(
             continue;
         Vec2d closest = seg.a + t * d;
         double dist2 = (pt - closest).squaredNorm();
-        if (dist2 < best_dist) {
-            best_dist = dist2;
-            best = &seg;
-            best_signed = cross2d(d, pt - seg.a) / seg.len;
-        }
+        const double center_sign = seg.center_signed > 0.0 ? 1.0 : -1.0;
+        const double signed_distance = cross2d(d, pt - seg.a) / seg.len;
+        max_penalty = std::max(
+            max_penalty, std::max(0.0, -center_sign * signed_distance - tol));
     }
-    if (!best || best_dist > max_influence_dist * max_influence_dist)
-        return 0.0;
-    double center_sign = best->center_signed > 0.0 ? 1.0 : -1.0;
-    return std::max(0.0, -center_sign * best_signed - tol);
+    return max_penalty;
 }
 
 inline double roadEdgeOutsidePenalty(
@@ -630,12 +658,18 @@ inline BoundarySafetyResult curveBoundarySafety(
 // 返回的线段集合与每次重建逐位一致。
 inline std::uint64_t boundarySafetyFingerprint(
         const std::vector<Boundary>& boundaries, const Vec2d& center,
-        const Polygon2d* fence_outline) {
+        const Polygon2d* fence_outline,
+        const std::vector<Lane>* road_lanes = nullptr) {
     std::uint64_t h = 1469598103934665603ULL;
     const auto mix = [&h](double v) {
         std::uint64_t bits = 0;
         std::memcpy(&bits, &v, sizeof(bits));
-        h = (h ^ bits) * 1099511628211ULL;
+        // 逐字节混合，避免两个坐标同时翻转符号位时，64位整字FNV的
+        // 最高位异或相互抵消（会把反射后的车道误当作同一快照）。
+        for (int byte = 0; byte < 8; ++byte) {
+            h = (h ^ (bits & 255u)) * 1099511628211ULL;
+            bits >>= 8;
+        }
     };
     const auto mixSize = [&h](std::size_t v) {
         h = (h ^ static_cast<std::uint64_t>(v)) * 1099511628211ULL;
@@ -660,12 +694,20 @@ inline std::uint64_t boundarySafetyFingerprint(
     } else {
         mixSize(0);
     }
+    mixSize(road_lanes ? road_lanes->size() + 1 : 0);
+    if (road_lanes)
+        for (const auto& lane : *road_lanes) {
+            mix(lane.width);
+            mixSize(lane.geometry.points.size());
+            for (const auto& point : lane.geometry.points) { mix(point[0]); mix(point[1]); }
+        }
     return h;
 }
 
 inline const std::vector<BoundarySafetySegment>& cachedBoundarySafetySegments(
         const std::vector<Boundary>& boundaries, const Vec2d& center,
-        const Polygon2d* fence_outline) {
+        const Polygon2d* fence_outline,
+        const std::vector<Lane>* road_lanes = nullptr) {
     struct Entry {
         std::uint64_t key = 0;
         bool valid = false;
@@ -675,7 +717,7 @@ inline const std::vector<BoundarySafetySegment>& cachedBoundarySafetySegments(
     static thread_local std::vector<Entry> cache(8);
     static thread_local std::size_t next_slot = 0;
     const std::uint64_t key =
-        boundarySafetyFingerprint(boundaries, center, fence_outline);
+        boundarySafetyFingerprint(boundaries, center, fence_outline, road_lanes);
     for (const Entry& entry : cache) {
         if (entry.valid && entry.key == key)
             return entry.segments;
@@ -683,7 +725,7 @@ inline const std::vector<BoundarySafetySegment>& cachedBoundarySafetySegments(
     Entry& slot = cache[next_slot];
     next_slot = (next_slot + 1) % cache.size();
     slot.segments =
-        buildBoundarySafetySegments(boundaries, center, nullptr, fence_outline);
+        buildBoundarySafetySegments(boundaries, center, nullptr, fence_outline, road_lanes);
     slot.key = key;
     slot.valid = true;
     return slot.segments;
@@ -696,9 +738,10 @@ inline BoundarySafetyResult curveBoundarySafety(
         double boundary_endpoint_tol = 0.10,
         double outside_tol = 0.05,
         const Polygon2d* fence_outline = nullptr,
-        double sample_spacing = 0.18) {
+        double sample_spacing = 0.18,
+        const std::vector<Lane>* road_lanes = nullptr) {
     const std::vector<BoundarySafetySegment>& all_segments =
-        cachedBoundarySafetySegments(boundaries, center, fence_outline);
+        cachedBoundarySafetySegments(boundaries, center, fence_outline, road_lanes);
     // 候选检查通常只涉及密集 Boundary 集合中的局部区域。
     // 保留 3 米缓冲带，因为 roadEdgeOutsidePenalty 会使用该范围；
     // 先过滤可避免每个采样点都扫描完整集合，同时保持结果不变。
@@ -853,7 +896,7 @@ inline BoundarySafetyResult curveBoundaryStrictSafetyForInput(
         const Polygon2d* fence_outline) {
     return curveBoundarySafety(
         curve, input.boundaries, boundarySafetyCenter(input), min_samples,
-        curve_endpoint_tol, boundary_endpoint_tol, outside_tol, fence_outline);
+        curve_endpoint_tol, boundary_endpoint_tol, outside_tol, fence_outline, 0.18, &input.lanes);
 }
 
 // ── 共享连接点的"离开楔形"豁免 ────────────────────────────────────────────
@@ -1030,14 +1073,14 @@ inline bool curveBoundaryContactsAreDepartureWedges(
     return any_contact;
 }
 
-/// 生成、优化后审计与公共约束验证共用的输入级边界口径。只有精细路口面可作为
-/// RoadEdge 重复轮廓证据；粗糙包络不参与该判断，避免放宽真实道路边界。
+/// 生成、优化后审计与公共约束验证共用的输入级边界口径。粗糙面同样是输入给出的
+/// 可行域；它只影响几何精度说明，不得关闭 RoadEdge 与路口面外溢检查。
 inline BoundarySafetyResult curveBoundarySafetyForInput(
         const BezierCurve& curve, const IntersectionInput& input,
         int min_samples = 64, double curve_endpoint_tol = kConnectionPointTolerance,
         double boundary_endpoint_tol = 0.10, double outside_tol = 0.05) {
     const Polygon2d* fence_outline =
-        !input.area.is_rough && !input.area.geometry.outer.empty()
+        !input.area.geometry.outer.empty()
             ? &input.area.geometry : nullptr;
     BoundarySafetyResult result = curveBoundaryStrictSafetyForInput(
         curve, input, min_samples, curve_endpoint_tol, boundary_endpoint_tol,

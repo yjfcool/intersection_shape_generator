@@ -5,12 +5,75 @@
 #include "curve/curve_utils.h"
 #include "curve/hermite_init.h"
 #include "optimizer/sdf_field.h"
+#include "constraints/boundary_safety.h"
 
 #include "io/iodata_shapefile.h"
 
 using Catch::Matchers::WithinAbs;
 
 using namespace isg;
+
+// 远处路缘不应被外推为无限半平面；局部外侧及真实穿越仍有惩罚。
+TEST_CASE("Boundary optimisation uses the audited finite road-edge influence",
+          "[penalty][boundary][finite_edge]") {
+    Boundary edge;
+    edge.type = Boundary::Type::RoadEdge;
+    edge.geometry.points = {Vec2d(-20, 0), Vec2d(20, 0)};
+    PenaltyCost cost;
+    cost.boundaries = {edge};
+    cost.road_center = Vec2d(0, 5);
+    cost.buildCache();
+    const auto line = [](Vec2d a, Vec2d b) {
+        BezierCurve curve;
+        curve.segs.push_back(makeCubicG1(a, b - a, b, b - a, 0.3));
+        return curve;
+    };
+    CHECK(cost.evalBoundary(BezierCurve{}) == 0.0);
+    CHECK(cost.evalBoundary(line({-5, -20}, {5, -20})) == 0.0);
+    CHECK(cost.evalBoundary(line({-5, 2}, {5, 2})) == 0.0);
+    CHECK(cost.evalBoundary(line({-5, -2}, {5, -2})) > 0.0);
+    CHECK(cost.evalBoundary(line({-5, -5}, {5, 5})) > 0.0);
+    // 在3m影响域边界两侧，与生产最终审计采用相同的包围盒判定。
+    const auto segments = buildBoundarySafetySegments({edge}, cost.road_center);
+    for (double y : {-3.01, -3.0, -2.99, -0.1, 0.1, 2.0}) {
+        const auto curve = line({-5, y}, {5, y});
+        double expected = 0.0;
+        for (int i = 1; i < 24; ++i) {
+            const double p = roadEdgeOutsidePenalty(
+                curve.segs.front().evaluate(double(i) / 24), segments);
+            expected += p * p * 30.0;
+        }
+        CHECK_THAT(cost.evalBoundary(curve), WithinAbs(expected, 1e-8));
+    }
+}
+
+TEST_CASE("RoadEdge clearance penalty uses the endpoint-derived threshold",
+          "[penalty][road_edge_clearance]") {
+    Boundary edge;
+    edge.type = Boundary::Type::RoadEdge;
+    edge.geometry.points = {Vec2d(-20, 0), Vec2d(20, 0)};
+    PenaltyCost cost;
+    cost.boundaries = {edge};
+    cost.road_center = Vec2d(0, 5);
+    cost.road_edge_clearance = 1.0;
+    cost.buildCache();
+
+    const auto curve = [](double handle_y) {
+        BezierCurve result;
+        BezierSegment segment;
+        segment.ctrl[0] = Vec2d(-5, 0.95);
+        segment.ctrl[1] = Vec2d(-2, handle_y);
+        segment.ctrl[2] = Vec2d(2, handle_y);
+        segment.ctrl[3] = Vec2d(5, 0.95);
+        result.segs.push_back(segment);
+        return result;
+    };
+
+    // 端点距离为 0.95m，整条曲线阈值为 0.85m；0.90m 中段不应受净距惩罚。
+    CHECK(cost.evalBoundary(curve(0.90)) == 0.0);
+    // 同一端点条件下，中段降到阈值以下仍应受到优化器惩罚。
+    CHECK(cost.evalBoundary(curve(0.60)) > 0.0);
+}
 
 // ──────────────────────────────────────────────────────────────
 //  L-BFGS: minimise a simple quadratic  f = ||x - x*||^2

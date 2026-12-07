@@ -7,6 +7,7 @@
 //      由 tools/test_report.py 汇总进 Excel 的“性能”sheet。
 //
 // 判级：单路口生成耗时上限 15000ms（产品要求），超限记 error；
+// 重复测量按最大值判硬上限并返回非零；中位数仅作典型耗时展示。
 // 另外记录 3000ms 的交互体验参考线，超过记 warn，便于提前发现性能劣化趋势。
 //
 // 用法：
@@ -15,6 +16,7 @@
 #include "intersection_shape_generator.h"
 #include "io/iodata_json.h"
 #include "utils.h"
+#include "perf_measurement.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,14 +33,6 @@ namespace {
 
 const double kHardLimitMs = 15000.0;  ///< 产品硬上限
 const double kSoftLimitMs = 3000.0;   ///< 交互体验参考线
-
-/// 取中位数（重复测量抑制单次抖动）。
-double median(std::vector<double> v) {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    const size_t n = v.size();
-    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
-}
 
 /// 取文件名（作为按文件统计的键）。
 std::string baseName(const std::string& path) {
@@ -149,18 +143,20 @@ int main(int argc, char** argv) {
             samples.push_back(std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count());
         }
-        const double ms = median(samples);
+        const auto measurement = summarizePerformance(samples);
+        const double ms = measurement.median;
         std::printf("%s ok=%d %.1f ms\n", paths[i].c_str(), ok ? 1 : 0, ms);
 
-        const char* severity = ms > kHardLimitMs ? "error"
+        const char* severity = measurement.exceedsHardLimit(kHardLimitMs) ? "error"
                              : (ms > kSoftLimitMs ? "warn" : "info");
-        if (ms > kHardLimitMs) ++over_hard;
+        if (measurement.exceedsHardLimit(kHardLimitMs)) ++over_hard;
         char detail[160];
         std::snprintf(detail, sizeof(detail),
                       "单路口生成耗时中位数（%d 次测量，min=%.0fms max=%.0fms）",
-                      repeat, *std::min_element(samples.begin(), samples.end()),
-                      *std::max_element(samples.begin(), samples.end()));
+                      repeat, measurement.minimum, measurement.maximum);
         emit("perf.generation_ms", name, severity, "ms", ms, kHardLimitMs, detail);
+        emit("perf.generation_max_ms", name, severity, "ms", measurement.maximum,
+             kHardLimitMs, "重复测量最大值；硬上限按任一次超限判定");
         if (!ok)
             emit("perf.generation_failed", name, "error", "", 0.0, 0.0,
                  "generate() 返回 false，耗时数据仅供参考");
@@ -172,5 +168,5 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "写入 CSV 失败: %s\n", csv.c_str());
         return 1;
     }
-    return 0;
+    return over_hard > 0 ? 1 : 0;
 }

@@ -18,14 +18,16 @@ const std::vector<IsgDbfField> kLaneFields = {
         {"REDGE", 'C', 64, 0},
         {"GROUP_ID", 'C', 64, 0},
         {"GROUP_TYPE", 'C', 64, 0},
-        {"MOTOWAY", 'C', 64, 0},
+        {"MOTOR_LANE", 'C', 64, 0},
+        {"LANE_TYPE", 'C', 64, 0},
+        {"CON_NUM", 'C', 64, 0},
 };
 const std::vector<IsgDbfField> kConnectivityFields = {
         {"ID", 'C', 64, 0},
         {"FLANE", 'C', 64, 0},
         {"TLANE", 'C', 64, 0},
         {"TURN_TYPE", 'C', 64, 0},
-        {"LANE_TYPE", 'C', 64, 0},
+        {"MOTOR_LANE", 'C', 64, 0},
         {"FIXED_SHAPE", 'C', 64, 0},
 };
 const std::vector<IsgDbfField> kConnectivityCurveFields = {
@@ -33,8 +35,8 @@ const std::vector<IsgDbfField> kConnectivityCurveFields = {
         {"FLANE", 'C', 64, 0},
         {"TLANE", 'C', 64, 0},
         {"TURN_TYPE", 'C', 64, 0},
-        {"LANE_TYPE", 'C', 64, 0},
-        {"LOGIC_TYPE", 'C', 64, 0},
+        {"MOTOR_LANE", 'C', 64, 0},
+        {"MOTOR_LOGIC", 'C', 64, 0},
         {"FIXED_SHAPE", 'C', 64, 0},
         {"UPDATE_SHAPE", 'C', 64, 0},
 };
@@ -64,7 +66,7 @@ const std::vector<IsgDbfField> kControlPointFields = {
         {"TURN_TYPE", 'C', 64, 0},
         {"FLANE", 'C', 64, 0},
         {"TLANE", 'C', 64, 0},
-        {"LANE_TYPE", 'C', 64, 0},
+        {"MOTOR_LANE", 'C', 64, 0},
         {"FIXED_SHAPE", 'C', 64, 0},
 };
 
@@ -191,8 +193,11 @@ bool save(const NonMotorBackbone& nonmotor_backbone, std::string dir, std::strin
 bool save(const IntersectionInput& input, std::string out_dir, std::string prefix) {
     writeShapes(out_dir, prefix + "_lanes", SHP_POLYLINEZ, kLaneFields, input.lanes,
         [](const Lane& lane, std::size_t) {
+            const auto it = lane.attrs.find("CON_NUM");
+            std::string con_num = (it == lane.attrs.end()) ? "0" : it->second;
             return std::vector<std::string>{lane.id, std::to_string(lane.laneOrder),
-                lane.left_edge_id, lane.right_edge_id, lane.groupId, "", std::to_string(lane.motoway)};
+                lane.left_edge_id, lane.right_edge_id, lane.groupId, "",
+                std::to_string(static_cast<int>(lane.motor_lane)), std::to_string(lane.lane_type), con_num};
         }, lineGeometry<Lane>);
 
     writeShapes(out_dir, prefix + "_connectivities", SHP_POLYLINEZ, kConnectivityFields,
@@ -201,7 +206,7 @@ bool save(const IntersectionInput& input, std::string out_dir, std::string prefi
             return std::vector<std::string>{
                 connectivity.id,connectivity.entry_lane_id, connectivity.exit_lane_id,
                 std::to_string(static_cast<int>(connectivity.turn_type)),
-                std::to_string(static_cast<int>(connectivity.lane_type)),
+                std::to_string(static_cast<int>(connectivity.motor_lane)),
                 connectivity.fixed_shape ? "1" : "0"};
         },
         [](const Connectivity& connectivity, std::vector<ShapePoint>& points) {
@@ -265,7 +270,7 @@ bool save(const IntersectionOutput& output, std::string out_dir, std::string pre
             const int segment_count = curve.curve ? curve.curve->numSegments() : 0;
             return std::vector<std::string>{curve.id, std::to_string(segment_count),
                 std::to_string(static_cast<int>(curve.turn_type)), curve.entry_lane_id,
-                curve.exit_lane_id, std::to_string(static_cast<int>(curve.lane_type)),
+                curve.exit_lane_id, std::to_string(static_cast<int>(curve.motor_lane)),
                 curve.fixed_shape ? "1" : "0"};
         },
         [](const ConnectivityCurve& curve, std::vector<ShapePoint>& points) {
@@ -289,8 +294,8 @@ bool save(const IntersectionOutput& output, std::string out_dir, std::string pre
             return std::vector<std::string>{curve.id,
                 curve.entry_lane_id, curve.exit_lane_id,
                 std::to_string(static_cast<int>(curve.turn_type)),
-                std::to_string(static_cast<int>(curve.lane_type)),
-                std::to_string(static_cast<int>(curve.logic_type)),
+                std::to_string(static_cast<int>(curve.motor_lane)),
+                std::to_string(static_cast<int>(curve.motor_logic)),
                 curve.fixed_shape ? "1" : "0", curve.update_shape ? "1" : "0"};
         },
         [](const ConnectivityCurve& curve, std::vector<ShapePoint>& points) {

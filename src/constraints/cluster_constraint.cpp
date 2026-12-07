@@ -23,7 +23,8 @@ std::vector<ConstraintResult> evaluateClusterIntersections(
         if (sibling == state.accepted_curves.end()) continue;
 
         const bool adherence = curvesHaveForbiddenAdherenceForAudit(
-            curve, sibling->second, context.profile.cluster_endpoint_tolerance);
+            curve, sibling->second, context.profile.cluster_endpoint_tolerance,
+            context.profile.cluster_adherence_tolerance);
         const bool crossing = curvesIntersectBusiness(
             curve, sibling->second, context.profile.cluster_endpoint_tolerance);
         const bool structural_exempt = pair.exempt == CrossExemption::StructuralCross &&

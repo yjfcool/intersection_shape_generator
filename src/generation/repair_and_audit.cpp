@@ -1,4 +1,5 @@
 #include "generation/repair_and_audit.h"
+#include "domain/generation_types.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -15,14 +16,16 @@ PhysicalRepairResult PhysicalRepairCoordinator::repair(
     PhysicalRepairResult result;
     result.curve = current;
     result.risk = auditor(result.curve);
-    if (geometric_uturn && result.risk.boundary) {
+    if (geometric_uturn && (result.risk.boundary || result.risk.fence)) {
         const PhysicalRiskSnapshot initial_risk = auditor(initial);
         if (!initial_risk.physical()) {
             result.curve = initial;
             result.risk = initial_risk;
         }
     }
-    if (result.risk.boundary && !geometric_uturn) {
+    // 面外与 Boundary 穿越都由同一个局部几何候选修复器处理；不能只看
+    // boundary 标志，否则 rough 面外曲线会直接跳过修复而进入最终审计。
+    if ((result.risk.boundary || result.risk.fence) && !geometric_uturn) {
         BezierCurve repaired = result.curve;
         if (boundary_repair(result.curve, repaired)) {
             result.curve = repaired;
@@ -121,6 +124,8 @@ void FinalCurveAuditor::apply(const FinalCurveAuditSnapshot& snapshot,
     }
     if (snapshot.update_fence_overflow)
         curve.violation.max_fence_overflow = snapshot.max_fence_overflow;
+    if (snapshot.fence_violation)
+        curve.violation.reason = "curve leaves input intersection area";
     if (snapshot.self_intersection)
         curve.violation.reason = "curve self-intersects away from endpoints";
     if (snapshot.boundary_intersection) {
@@ -135,10 +140,18 @@ void FinalCurveAuditor::apply(const FinalCurveAuditSnapshot& snapshot,
             "ordinary single cubic control points leave endpoint direction axes";
     }
     if (snapshot.self_intersection || snapshot.boundary_intersection ||
+        snapshot.fence_violation ||
         snapshot.road_edge_clearance_violation ||
         snapshot.ordinary_single_axis_violation ||
         curve.violation.max_obstacle_penetration > 0.05) {
-        curve.status = CurveStatus::Degraded;
+        // 面外、Boundary 穿越和 RoadEdge 清距属于不可交付的硬物理违约；
+        // 保留诊断曲线供定位，但状态必须明确为 Infeasible，不能以 Degraded
+        // 继续当作可用挂接。自交/普通形态和障碍侵入沿用兼容的 Degraded。
+        const bool hard_physical = snapshot.fence_violation ||
+            snapshot.boundary_intersection ||
+            snapshot.road_edge_clearance_violation;
+        curve.status = hard_physical ? CurveStatus::Infeasible
+                                     : CurveStatus::Degraded;
     } else if (!curve.violation.exempt_crosses.empty()) {
         curve.status = CurveStatus::WarnA2;
     } else {
@@ -146,7 +159,27 @@ void FinalCurveAuditor::apply(const FinalCurveAuditSnapshot& snapshot,
     }
 }
 
-// 最终曲线对审计跳过结构性交叉，其余发现交由统一状态回写处理。
+void FinalCurveAuditor::applyHardReport(
+    const ConstraintReport& report, ConnectivityCurve& curve) const {
+    for (const auto& result : report.results) {
+        if (result.severity != ConstraintSeverity::Hard ||
+            result.state != ConstraintState::Violated) continue;
+        const bool physical = result.id.compare(0, 9, "physical.") == 0 ||
+            result.id == "fence.containment" || result.id == "geometry.self_intersection";
+        if (physical || curve.status == CurveStatus::Infeasible)
+            curve.status = CurveStatus::Infeasible;
+        else
+            curve.status = CurveStatus::Degraded;
+        const std::string reason = result.id + ": " + result.reason;
+        if (curve.violation.reason.find(reason) == std::string::npos) {
+            if (!curve.violation.reason.empty()) curve.violation.reason += "; ";
+            curve.violation.reason += reason;
+        }
+    }
+}
+
+// 兼容配对审计跳过结构性交叉；严格最终审计传入取消豁免的配对副本，
+// 由其判据仅豁免交叉、继续检查重叠。
 std::vector<FinalPairFinding> FinalPairAuditor::audit(
     const std::vector<CurvePair>& pairs,
     const std::vector<ConnectivityCurve>& results,
@@ -196,12 +229,24 @@ void FinalPairAuditor::apply(
         ConnectivityCurve& b = results[ib->second];
         a.violation.exempt_crosses.push_back(finding.location);
         b.violation.exempt_crosses.push_back(finding.location);
+        // 位置标记不足以解释最终失败；保留具体邻居，且不覆盖已有物理原因。
+        const auto append_reason = [](ConnectivityCurve& curve, const ConnId& sibling) {
+            const std::string reason = "cluster.intersection." + sibling +
+                ": same-cluster curves cross or overlap away from connection endpoints";
+            if (curve.violation.reason.find(reason) != std::string::npos) return;
+            if (!curve.violation.reason.empty()) curve.violation.reason += "; ";
+            curve.violation.reason += reason;
+        };
+        append_reason(a, b.id);
+        append_reason(b, a.id);
         const CurveStatus status =
             finding.exemption == CrossExemption::ObstacleCross
                 ? CurveStatus::WarnA2 : CurveStatus::Degraded;
-        if (a.status == CurveStatus::OK || status == CurveStatus::Degraded)
+        if (a.status != CurveStatus::Infeasible &&
+            (a.status == CurveStatus::OK || status == CurveStatus::Degraded))
             a.status = status;
-        if (b.status == CurveStatus::OK || status == CurveStatus::Degraded)
+        if (b.status != CurveStatus::Infeasible &&
+            (b.status == CurveStatus::OK || status == CurveStatus::Degraded))
             b.status = status;
     }
 }

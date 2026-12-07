@@ -22,7 +22,7 @@ inline double obstacleAvoidanceClearanceForMode(int mode) {
     return mode == 2 ? 1.0 : 0.0;
 }
 
-/// RoadEdge避让清距规则: mode=2 对道路边缘也保留1m非端点净距。
+/// RoadEdge避让名义净距: mode=2 默认1m；端点距离触发的动态阈值由统一清距判据计算。
 inline double roadEdgeAvoidanceClearanceForMode(int mode) {
     return mode == 2 ? 1.0 : 0.0;
 }

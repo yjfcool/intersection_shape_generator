@@ -39,6 +39,7 @@ struct PenaltyWeights {
 
 struct BoundarySegment {
     Vec2d a, b;
+    BoundingBox2d bbox; ///< 有限边段包围盒；与最终边缘审计采用相同的局部影响域
     double len = 0.0;
     double center_signed = 0.0;
     bool road_edge = false;
@@ -105,7 +106,9 @@ private:
     void addObstacleGrad(const BezierCurve& c, const VecXd& params, double w, VecXd& grad) const;
 
     /// 边界+围栏+簇+人行横道项的中心差分数值梯度
-    void addNumericGrad(const VecXd& params, double w_bnd, double w_fence, double w_cluster, double w_xwalk, VecXd& grad);
+    void addNumericGrad(const VecXd& params, const BezierCurve& curve,
+                        bool boundary_active, bool fence_active,
+                        bool cluster_active, bool crosswalk_active, VecXd& grad);
 
     /// 平滑项解析梯度（基于曲率导数）
     void addSmoothGrad(const BezierCurve& c, const VecXd& params, double w, VecXd& grad) const;

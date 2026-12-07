@@ -14,8 +14,14 @@
 #include "nonmotor/nonmotor_connectivity_generator.h"
 #include "nonmotor/nonmotor_corner_rounding.h"
 #include "nonmotor/nonmotor_surface_constraints.h"
+#include "nonmotor/nonmotor_utils.h"
+#include "nonmotor/nonmotor_point_thinning.h"
 #include "toolkits/toolkits.h"
 #include "curve/curve_utils.h"
+#include "intersection_shape_generator.h"
+#include "constraints/cluster_order.h"
+#include "constraints/constraint_evaluator.h"
+#include "optimizer/sdf_field.h"
 
 namespace {
 
@@ -27,6 +33,16 @@ isg::Lane makeLane(const std::string& id, const isg::Vec2d& a, const isg::Vec2d&
     return lane;
 }
 
+// 几何回归显式覆盖全部非机动声明；业务分流由专用门禁用例独立验证。
+isg::IntersectionInput declaredNonmotorInput(const isg::IntersectionInput& input) {
+    auto selected = input;
+    selected.connectivities.erase(std::remove_if(selected.connectivities.begin(),
+        selected.connectivities.end(), [](const isg::Connectivity& c) {
+            return c.motor_lane != isg::MotorLaneType::NonMotorLane;
+        }), selected.connectivities.end());
+    return selected;
+}
+
 bool hasPoint(const isg::LineString2d& line, const isg::Vec2d& point) {
     for (const auto& candidate : line.points)
         if ((candidate.xy() - point).norm() < 1e-7) return true;
@@ -34,6 +50,855 @@ bool hasPoint(const isg::LineString2d& line, const isg::Vec2d& point) {
 }
 
 }  // namespace
+
+namespace {
+
+// 进入端(0,0)到退出端(10,0)朝东，右侧为南；分别构造两种角色的额外组。
+isg::IntersectionInput rightTurnRoutingInput(int entry_groups, int exit_groups) {
+    isg::IntersectionInput input;
+    auto entry = makeLane("entry", {0,-10}, {0,0});
+    auto exit = makeLane("exit", {10,0}, {20,0});
+    entry.motor_lane = exit.motor_lane = isg::MotorLaneType::NonMotorLane;
+    entry.laneOrder = exit.laneOrder = -1;
+    input.lanes = {entry,exit};
+    isg::LaneGroup eg; eg.id="entry-group"; eg.role=isg::GroupRole::Entry; eg.lanes={entry.id};
+    isg::LaneGroup xg; xg.id="exit-group"; xg.role=isg::GroupRole::Exit; xg.lanes={exit.id};
+    input.lane_groups={eg,xg};
+    for (int role=0; role<2; ++role) {
+        const int count=role==0 ? entry_groups : exit_groups;
+        for (int i=0; i<count; ++i) {
+            const std::string id="extra-"+std::to_string(role)+"-"+std::to_string(i);
+            auto lane=makeLane(id, {3.0+i,-3.0}, {3.0+i,-2.0});
+            lane.laneOrder=-1; input.lanes.push_back(lane);
+            isg::LaneGroup g; g.id=id; g.role=role==0 ? isg::GroupRole::Entry : isg::GroupRole::Exit;
+            g.lanes={id}; input.lane_groups.push_back(g);
+        }
+    }
+    isg::Connectivity c; c.id="right"; c.entry_lane_id=entry.id; c.exit_lane_id=exit.id;
+    c.enterGroupId=eg.id; c.exitGroupId=xg.id; c.turn_type=isg::ConnTurnType::TurnRight;
+    c.motor_lane=isg::MotorLaneType::NonMotorLane; input.connectivities.push_back(c);
+    return input;
+}
+
+// 同一刚体变换作用于车道及路口外环，辅助验证周边顺序与坐标原点/朝向无关。
+void transformRoutingLanes(isg::IntersectionInput& input, double angle, const isg::Vec2d& shift) {
+    const double cs=std::cos(angle), sn=std::sin(angle);
+    const auto transform = [&](isg::Vec3d& p) {
+        const double x=p.x(),y=p.y();
+        p.x()=cs*x-sn*y+shift.x(); p.y()=sn*x+cs*y+shift.y();
+    };
+    for (auto& lane:input.lanes) for (auto& p:lane.geometry.points) transform(p);
+    for (auto& p:input.area.geometry.outer) transform(p);
+}
+
+} // namespace
+
+TEST_CASE("right-turn routing uses perimeter groups independently of yield", "[routing]") {
+    for (int entries=0; entries<=2; ++entries) for (int exits=0; exits<=2; ++exits) {
+        INFO("right-side entries="<<entries<<" exits="<<exits);
+        const auto input=rightTurnRoutingInput(entries,exits);
+        CHECK(isg::countRightSideGroups(input.connectivities[0],isg::GroupRole::Entry,input)==entries);
+        CHECK(isg::countRightSideGroups(input.connectivities[0],isg::GroupRole::Exit,input)==exits);
+        const auto motor=isg::ConnectivityMotorLogicFilter(input,true);
+        const auto nm=isg::ConnectivityMotorLogicFilter(input,false);
+        // 右侧有组即准入非机动，不要求提右；无组时走机动。
+        CHECK(nm.connectivities.size()==size_t(entries+exits>0));
+        CHECK(motor.connectivities.size()+nm.connectivities.size()==1);
+        // 无输入面的调用沿组中心角度排序；远处候选不在逆时针开区间内。
+        auto isolated=input;
+        for(size_t i=2;i<isolated.lanes.size();++i) for(auto& p:isolated.lanes[i].geometry.points) p.x()+=30;
+        isolated.lanes.push_back(makeLane("north",{100,99},{100,100}));
+        isg::LaneGroup north; north.id="north"; north.role=isg::GroupRole::Entry; north.lanes={"north"};
+        isolated.lane_groups.push_back(north);
+        CHECK(isg::interveningRightTurnGroups(isolated.connectivities[0],isolated).empty());
+        CHECK(isg::countRightSideGroups(isolated.connectivities[0],isg::GroupRole::Entry,isolated)==0);
+        CHECK(isg::countRightSideGroups(isolated.connectivities[0],isg::GroupRole::Exit,isolated)==0);
+        CHECK(isg::ConnectivityMotorLogicFilter(isolated,false).connectivities.empty());
+        for (bool entry_yield : {false, true}) for (bool exit_yield : {false, true}) {
+            auto yield = input;
+            yield.lanes[0].attrs["CON_NUM"] = entry_yield ? "2" : "0";
+            yield.lanes[1].attrs["CON_NUM"] = exit_yield ? "3" : "-1";
+            const bool expected_motor = entries+exits==0; // 由真实途经组决定，提右两端组合不改变分流。
+            CHECK(isg::ConnectivityMotorLogicFilter(yield,true).connectivities.size() == size_t(expected_motor));
+            CHECK(isg::ConnectivityMotorLogicFilter(yield,false).connectivities.size() == size_t(!expected_motor));
+        }
+        // 机动车声明始终优先，不能被特殊右转规则送入非机动生成器。
+        auto declared_motor=input; declared_motor.connectivities[0].motor_lane=isg::MotorLaneType::MotorLane;
+        CHECK(isg::ConnectivityMotorLogicFilter(declared_motor,false).connectivities.empty());
+    }
+}
+
+// 右侧没有途经组时全部按机动，不论是单端提右、两端提右还是无提右。
+TEST_CASE("right-turn routing sends isolated yield-right endpoints to motor logic", "[routing][right-special]") {
+    for(bool entry_yield:{false,true}) for(bool exit_yield:{false,true}) {
+        auto input=rightTurnRoutingInput(0,0);
+        if(entry_yield) input.lanes[0].attrs["CON_NUM"]="1";
+        if(exit_yield) input.lanes[1].attrs["CON_NUM"]="1";
+        CHECK(isg::interveningRightTurnGroups(input.connectivities[0],input).empty());
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+        auto missing=input; missing.connectivities[0].exit_lane_id="missing";
+        CHECK_FALSE(isg::isYieldRightLane(missing.connectivities[0].exit_lane_id,missing));
+        CHECK(isg::ConnectivityMotorLogicFilter(missing,false).connectivities.empty());
+        input.connectivities[0].motor_lane=isg::MotorLaneType::MotorLane;
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+    }
+}
+
+TEST_CASE("straight and left nonmotor routes require forward backbone hits and a CCW path",
+          "[routing][backbone-route]") {
+    auto input=rightTurnRoutingInput(0,0);
+    input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    input.area.geometry.outer={{-10,-10},{10,-10},{10,10},{-10,10}};
+    isg::NonMotorBackbone backbone;
+    backbone.closed=true;
+    backbone.ring_geometry.points={{-5,-5},{5,-5},{5,5},{-5,5},{-5,-5}};
+    CHECK(isg::findNonMotorBackboneRouteFailures(input,backbone).empty());
+
+    // 仅最近投影能贴到骨干但没有射线交点时，路由预检必须回退为机动。
+    auto no_hit=input;
+    no_hit.lanes[0].geometry.points={{-10,10},{0,10}};
+    auto failures=isg::findNonMotorBackboneRouteFailures(no_hit,backbone);
+    REQUIRE(failures.size()==1);
+    CHECK(failures[0].connectivity_id=="right");
+    CHECK(failures[0].reason.find("does not intersect")!=std::string::npos);
+
+    // 环顺序反向虽能截到几何，但不能作为按逆时针连续截取的路径。
+    auto clockwise=backbone;
+    std::reverse(clockwise.ring_geometry.points.begin(),clockwise.ring_geometry.points.end());
+    failures=isg::findNonMotorBackboneRouteFailures(input,clockwise);
+    REQUIRE(failures.size()==1);
+    CHECK(failures[0].reason.find("counterclockwise")!=std::string::npos);
+
+    // 未闭合环不能支撑跨环路径；同一几何仍有交点，但截取串不合格。
+    auto open=backbone;
+    open.closed=false;
+    failures=isg::findNonMotorBackboneRouteFailures(input,open);
+    REQUIRE(failures.size()==1);
+    CHECK(failures[0].reason.find("counterclockwise")!=std::string::npos);
+
+    input.connectivities[0].turn_type=isg::ConnTurnType::TurnLeft;
+    CHECK(isg::findNonMotorBackboneRouteFailures(input,backbone).empty());
+    // 仅一端命中也必须回退；右转和掉头不受这项直行/左转门禁影响。
+    auto bad_exit=input;
+    bad_exit.lanes[1].geometry.points={{10,10},{20,10}};
+    CHECK(isg::findNonMotorBackboneRouteFailures(bad_exit,backbone).size()==1);
+    for (const auto turn : {isg::ConnTurnType::TurnRight,isg::ConnTurnType::UTurnLeft}) {
+        no_hit.connectivities[0].turn_type=turn;
+        CHECK(isg::findNonMotorBackboneRouteFailures(no_hit,backbone).empty());
+    }
+
+    // 共线有限段上的最近前向交点、重复环顶点都不能被误判为未命中或断路。
+    auto collinear=input;
+    collinear.lanes[0].geometry.points={{-10,-5},{-8,-5}};
+    CHECK(isg::findNonMotorBackboneRouteFailures(collinear,backbone).empty());
+    auto repeated=backbone;
+    repeated.ring_geometry.points.insert(repeated.ring_geometry.points.begin()+2,{5,-5});
+    CHECK(isg::findNonMotorBackboneRouteFailures(input,repeated).empty());
+    auto missing=input;
+    missing.connectivities[0].entry_lane_id="missing";
+    CHECK(isg::findNonMotorBackboneRouteFailures(missing,backbone).size()==1);
+    missing=input;
+    missing.lanes[1].geometry.points={missing.lanes[1].geometry.points.front()};
+    CHECK(isg::findNonMotorBackboneRouteFailures(missing,backbone).size()==1);
+}
+
+TEST_CASE("nonmotor CCW cuts follow continuous open chains independently of edge direction",
+          "[routing][backbone-route]") {
+    auto input=rightTurnRoutingInput(0,0);
+    input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    input.lanes[0].geometry.points={{0,-10},{0,-8}};
+    input.lanes[1].geometry.points={{0,8},{0,10}};
+    isg::NonMotorBackbone backbone;
+    const std::vector<isg::Vec3d> corners={{-5,-5},{5,-5},{5,5},{-5,5}};
+    for(size_t i=0;i<corners.size();++i) {
+        isg::NonMotorBackboneNode n; n.id=std::to_string(i); n.point=corners[i];
+        backbone.nodes.push_back(n);
+        if(i+1==corners.size()) continue;
+        isg::NonMotorBackboneEdge e;
+        e.id="edge-"+std::to_string(i); e.from=std::to_string(i); e.to=std::to_string(i+1);
+        e.geometry.points={corners[i],corners[i+1]}; e.branch=true;
+        if(i==1) e.geometry.points.insert(e.geometry.points.begin()+1,{6,0});
+        backbone.edges.push_back(e);
+    }
+    CHECK(isg::findNonMotorBackboneRouteFailures(input,backbone).empty());
+    // 实际生成必须使用同一开链截取，不能预检准入后退化成两交点直连。
+    auto generated_backbone=backbone;
+    auto curves=isg::NonMotorConnectivityGenerator().generate(input,{},generated_backbone);
+    REQUIRE(curves.size()==1);
+    CHECK(curves[0].violation.reason.find("no connected backbone route")==std::string::npos);
+    auto reversed=backbone;
+    std::reverse(reversed.edges.begin(),reversed.edges.end());
+    for(auto& e:reversed.edges) {
+        std::swap(e.from,e.to); std::reverse(e.geometry.points.begin(),e.geometry.points.end());
+    }
+    CHECK(isg::findNonMotorBackboneRouteFailures(input,reversed).empty());
+    auto broken=backbone; broken.edges[1].from="unconnected";
+    CHECK(isg::findNonMotorBackboneRouteFailures(input,broken).size()==1);
+    broken=backbone; broken.edges[1].geometry.points.front().x()+=1;
+    CHECK(isg::findNonMotorBackboneRouteFailures(input,broken).size()==1);
+    auto clockwise=input;
+    clockwise.lanes[0].geometry.points={{0,10},{0,8}};
+    clockwise.lanes[1].geometry.points={{0,-8},{0,-10}};
+    CHECK(isg::findNonMotorBackboneRouteFailures(clockwise,backbone).size()==1);
+}
+
+// 掉头允许沿开链双向取短路，但拓扑断缝、坐标断缝都不能用几何直连掩盖。
+TEST_CASE("nonmotor Uturns cut continuous open chains in either direction without bridging gaps",
+          "[uturn-group][backbone-route]") {
+    using namespace isg;
+    auto input=rightTurnRoutingInput(0,0);
+    auto& c=input.connectivities[0];c.turn_type=ConnTurnType::UTurnLeft;
+    input.lanes[0].geometry.points={{-4,-8},{-4,-4}};
+    input.lanes[1].geometry.points={{4,-4},{4,-8}};
+    NonMotorBackbone backbone;
+    const std::vector<Vec3d> corners={{-6,0},{0,0},{6,0}};
+    for (size_t i=0;i<corners.size();++i) {
+        NonMotorBackboneNode n;n.id=std::to_string(i);n.point=corners[i];backbone.nodes.push_back(n);
+        if (i+1==corners.size()) continue;
+        NonMotorBackboneEdge e;e.id="part"+std::to_string(i);e.from=std::to_string(i);e.to=std::to_string(i+1);
+        e.geometry.points={corners[i],corners[i+1]};e.branch=true;backbone.edges.push_back(e);
+    }
+    for (bool reverse:{false,true}) {
+        auto bb=backbone;
+        if (reverse) for (auto& e:bb.edges) {std::swap(e.from,e.to);std::reverse(e.geometry.points.begin(),e.geometry.points.end());}
+        const auto curves=NonMotorConnectivityGenerator().generate(input,{},bb);
+        REQUIRE(curves.size()==1);CHECK(curves[0].status==CurveStatus::OK);
+        CHECK(curves[0].geometry.points.front()==input.lanes[0].geometry.points.back());
+        CHECK(curves[0].geometry.points.back()==input.lanes[1].geometry.points.front());
+    }
+    for (bool coordinate_gap:{false,true}) {
+        auto bb=backbone;
+        if (coordinate_gap) bb.edges[1].geometry.points.front().x()+=0.1;
+        else bb.edges[1].from="gap";
+        const auto curves=NonMotorConnectivityGenerator().generate(input,{},bb);
+        REQUIRE(curves.size()==1);CHECK(curves[0].status==CurveStatus::Infeasible);
+        CHECK(curves[0].violation.reason.find("no connected backbone route")!=std::string::npos);
+    }
+}
+
+TEST_CASE("216919975 route preflight keeps the available CCW chain and rejects the missing arc",
+          "[routing][backbone-route]") {
+    const auto input=isg::IntersectionIO::loadFromFile(
+        std::string(PROJECT_ROOT_DIR)+"/datas/216919975_100001191.json");
+    const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
+    auto backbone=isg::NonMotorBackboneExtractor("").run(input);
+    CHECK_FALSE(backbone.closed);
+    const auto failures=isg::findNonMotorBackboneRouteFailures(nonmotor,backbone);
+    std::set<std::string> failed_ids;
+    for(const auto& failure:failures) failed_ids.insert(failure.connectivity_id);
+    CHECK((failed_ids==std::set<std::string>{"14","22","40"}));
+    // 56可经底部横道、道路Gap、右侧横道及43101034道路Gap连续逆时针截取。
+    // 48是掉头，不受本次直行/左转预检影响。
+    for(auto& edge:backbone.edges) {
+        std::swap(edge.from,edge.to); std::reverse(edge.geometry.points.begin(),edge.geometry.points.end());
+    }
+    const auto reversed_failures=isg::findNonMotorBackboneRouteFailures(nonmotor,backbone);
+    std::set<std::string> reversed_ids;
+    for(const auto& failure:reversed_failures) reversed_ids.insert(failure.connectivity_id);
+    CHECK(reversed_ids==failed_ids);
+}
+
+// 没有骨干的直行/左转按机动真实生成，保留机非声明；重复调用不能残留旧曲线或分流告警。
+TEST_CASE("top-level nonmotor route failure is generated once by motor logic",
+          "[routing][backbone-route][priority]") {
+    for (const auto turn : {isg::ConnTurnType::Straight,isg::ConnTurnType::TurnLeft})
+    for (bool fixed : {false,true}) {
+        auto input=rightTurnRoutingInput(1,0);
+        input.connectivities[0].turn_type=turn;
+        input.lanes[0].attrs["CON_NUM"]="1";
+        if (turn==isg::ConnTurnType::Straight) {
+            input.lanes[0].geometry.points={{-10,0,1},{0,0,2}};
+            input.lanes[1].geometry.points={{10,0,3},{20,0,4}};
+        } else {
+            input.lanes[1].geometry.points={{-10,10,3},{-20,10,4}};
+            isg::SafetyIsland island;
+            island.geometry.outer={{1,1},{2,1},{2,2},{1,2}};
+            input.safety_islands.push_back(island);
+        }
+        input.connectivities[0].fixed_shape=fixed;
+        if(fixed) {
+            input.connectivities[0].geometry.points={input.lanes[0].geometry.points.back()};
+            if(turn==isg::ConnTurnType::TurnLeft)
+                input.connectivities[0].geometry.points.push_back({0,10,2.5});
+            input.connectivities[0].geometry.points.push_back(input.lanes[1].geometry.points.front());
+        }
+        REQUIRE(isg::ConnectivityMotorLogicFilter(input,false).connectivities.size()==1);
+        const auto before=input.connectivities[0];
+        isg::IntersectionShapeGenerator generator;
+        isg::IntersectionOutput output;
+        const auto started=std::chrono::steady_clock::now();
+        REQUIRE(generator.generate(input,output,std::string(PROJECT_ROOT_DIR)+"/cmake-build-fast/nonmotor-priority-test"));
+        CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<15);
+        REQUIRE(output.connectivity_curves.size()==1);
+        const auto& curve=output.connectivity_curves[0];
+        CHECK(curve.motor_lane==isg::MotorLaneType::NonMotorLane);
+        CHECK(curve.motor_logic==isg::MotorLogicType::MotorLogic);
+        CHECK(curve.fixed_shape==fixed);
+        CHECK(output.perf.motor_count==1);
+        CHECK(output.perf.nonmotor_count==0);
+        REQUIRE(curve.curve);
+        CHECK((curve.curve->startPt()-input.entryPtDir(before.entry_lane_id).first).norm()<1e-8);
+        CHECK((curve.curve->endPt()-input.exitPtDir(before.exit_lane_id).first).norm()<1e-8);
+        CHECK(curve.curve->startTan().normalized().dot(input.entryPtDir(before.entry_lane_id).second)>0.999);
+        CHECK(curve.curve->endTan().normalized().dot(input.exitPtDir(before.exit_lane_id).second)>0.999);
+        CHECK_FALSE(isg::curveSelfIntersectsBusiness(*curve.curve,1.0));
+        if(fixed) CHECK(curve.geometry.points==before.geometry.points);
+        CHECK_FALSE(generator.lastReport().warnings.empty());
+        CHECK(input.connectivities[0].motor_lane==before.motor_lane);
+        CHECK(input.connectivities[0].fixed_shape==before.fixed_shape);
+        REQUIRE(generator.generate(input,output,std::string(PROJECT_ROOT_DIR)+"/cmake-build-fast/nonmotor-priority-test"));
+        CHECK(output.connectivity_curves.size()==1);
+    }
+}
+
+// 混合端部普通左转先进入候选；前向射线未命中、缺骨干或方向退化仍由顶层只回退一次。
+TEST_CASE("motor-to-nonmotor ordinary left turns use backbone preflight before motor fallback",
+          "[routing][backbone-route][left-preflight]") {
+    using namespace isg;
+    auto input=rightTurnRoutingInput(0,0);
+    auto& connection=input.connectivities[0]; connection.turn_type=ConnTurnType::TurnLeft;
+    input.lanes[0].motor_lane=MotorLaneType::MotorLane;
+    input.lanes[1].geometry.points={{0,10,2},{0,20,3}};
+    input.lanes[0].geometry.points={{-20,0,1},{-10,0,2}};
+    const auto before=input;
+    REQUIRE(ConnectivityMotorLogicFilter(input,false).connectivities.size()==1);
+    CHECK(ConnectivityMotorLogicFilter(input,true).connectivities.empty());
+    // 机动声明优先，提右/小路口特殊规则保持原口径，不将本次策略外推到其它分流分支。
+    auto motor_declared=input; motor_declared.connectivities[0].motor_lane=MotorLaneType::MotorLane;
+    CHECK(ConnectivityMotorLogicFilter(motor_declared,false).connectivities.empty());
+    auto yielding=input; yielding.lanes[0].attrs["CON_NUM"]="1";
+    CHECK(ConnectivityMotorLogicFilter(yielding,false).connectivities.empty());
+    auto small=input;
+    Lane extra=makeLane("small-nm",{-21,0},{-11,0}); extra.motor_lane=MotorLaneType::NonMotorLane;
+    small.lanes.push_back(extra); small.lane_groups[0].lanes.push_back(extra.id);
+    CHECK(ConnectivityMotorLogicFilter(small,false).connectivities.empty());
+
+    NonMotorBackbone ring; ring.closed=true;
+    ring.ring_geometry.points={{-5,-5},{5,-5},{5,5},{-5,5},{-5,-5}};
+    CHECK(findNonMotorBackboneRouteFailures(ConnectivityMotorLogicFilter(input,false),ring).empty());
+    for (int scenario:{0,1,2}) {
+        auto failed=input;
+        NonMotorBackbone empty;
+        if (scenario==1) failed.lanes[0].geometry.points={{-20,8},{-10,8}};
+        if (scenario==2) failed.lanes[0].geometry.points={failed.lanes[0].geometry.points.back()};
+        const auto errors=findNonMotorBackboneRouteFailures(ConnectivityMotorLogicFilter(failed,false),
+            scenario==0?empty:ring);
+        REQUIRE(errors.size()==1); CHECK(errors[0].connectivity_id==connection.id);
+        CHECK(errors[0].reason.find(scenario==2?"no valid extension":"does not intersect")!=std::string::npos);
+    }
+    for (bool fixed:{false,true}) {
+        auto failed=input;
+        failed.connectivities[0].fixed_shape=fixed;
+        if (fixed) failed.connectivities[0].geometry.points={{-10,0,2},{0,0,2},{0,10,2}};
+        IntersectionShapeGenerator generator; IntersectionOutput output;
+        for (int repeat=0;repeat<2;++repeat) {
+            REQUIRE(generator.generate(failed,output,"./cmake-build-fast/left-preflight-fallback/"));
+            REQUIRE(output.connectivity_curves.size()==1);
+            const auto& curve=output.connectivity_curves[0];
+            CHECK(curve.id==connection.id); CHECK(curve.motor_lane==MotorLaneType::NonMotorLane);
+            CHECK(curve.motor_logic==MotorLogicType::MotorLogic);
+            CHECK(curve.fixed_shape==fixed);
+            if (fixed) CHECK(curve.geometry.points==failed.connectivities[0].geometry.points);
+            CHECK(output.perf.motor_count==1); CHECK(output.perf.nonmotor_count==0);
+            CHECK(std::count_if(generator.lastReport().warnings.begin(),generator.lastReport().warnings.end(),
+                [&](const std::string& warning) {return warning.find("Connectivity "+connection.id+" reassigned to motor logic:")!=std::string::npos;})==1);
+        }
+    }
+    CHECK(input.connectivities[0].motor_lane==before.connectivities[0].motor_lane);
+    CHECK(input.lanes[0].motor_lane==before.lanes[0].motor_lane);
+    CHECK(input.lanes[1].motor_lane==before.lanes[1].motor_lane);
+}
+
+// 优先非机动几何保持不变；最终检查只将原有重叠/适用净距冲突记在后生成的机动结果上。
+TEST_CASE("prioritized nonmotor geometry stays immutable during final conflict checks",
+          "[routing][priority]") {
+    auto input=rightTurnRoutingInput(0,0);
+    input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    input.connectivities[0].motor_lane=isg::MotorLaneType::MotorLane;
+    input.lanes[0].geometry.points={{-10,0},{0,0}};
+    input.lanes[1].geometry.points={{10,0},{20,0}};
+    isg::ConnectivityCurve reserved;
+    reserved.id="reserved-nonmotor";
+    reserved.entry_lane_id="entry"; reserved.exit_lane_id="exit";
+    reserved.motor_logic=isg::MotorLogicType::NonMotorLogic;
+    reserved.geometry.points={{0,10,1},{5,10,2},{10,10,3}};
+    const auto original=reserved.geometry.points;
+    isg::ConnectivityCurve motor;
+    motor.id="motor"; motor.geometry.points=original;
+    std::vector<isg::ConnectivityCurve> motors{motor};
+    isg::auditPrioritizedNonmotorConflicts(input,{reserved},motors);
+    CHECK(motors[0].status==isg::CurveStatus::Infeasible);
+    CHECK(motors[0].violation.reason.find("nonmotor overlap conflict")!=std::string::npos);
+    CHECK(motors[0].geometry.points==original);
+
+    input.lanes[0].motor_lane=isg::MotorLaneType::MotorLane;
+    input.lanes[1].motor_lane=isg::MotorLaneType::NonMotorLane;
+    motor.geometry.points={{0,10.5},{10,10.5}}; motors={motor};
+    isg::auditPrioritizedNonmotorConflicts(input,{reserved},motors);
+    CHECK(motors[0].status==isg::CurveStatus::Degraded);
+    CHECK(motors[0].violation.reason.find("nonmotor clearance conflict")!=std::string::npos);
+    CHECK(reserved.geometry.points==original);
+
+    // 单点机非交叉不是原有重叠规则的禁行对象，不应新增“一律不交叉”的门禁。
+    input.lanes[0].motor_lane=isg::MotorLaneType::NonMotorLane;
+    motor.geometry.points={{5,9},{5,11}}; motors={motor};
+    isg::auditPrioritizedNonmotorConflicts(input,{reserved},motors);
+    CHECK(motors[0].status==isg::CurveStatus::OK);
+}
+
+// 全路口生成单独执行，避免与其他测试并发时污染15秒单路口计时。
+TEST_CASE("216919975 generates nonmotor first and emits each final routing exactly once",
+          "[.][priority-full]") {
+    const auto input=isg::IntersectionIO::loadFromFile(
+        std::string(PROJECT_ROOT_DIR)+"/datas/216919975_100001191.json");
+    const auto input_copy=input;
+    isg::IntersectionOutput output;
+    isg::IntersectionShapeGenerator generator;
+    const auto started=std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(input,output,std::string(PROJECT_ROOT_DIR)+
+                               "/cmake-build-fast/nonmotor-priority-full"));
+    const double milliseconds=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-started).count();
+    INFO("full intersection milliseconds="<<milliseconds);
+    CHECK(milliseconds<15000.0);
+    CHECK(output.perf.motor_count==46);
+    CHECK(output.perf.nonmotor_count==2);
+    REQUIRE(output.connectivity_curves.size()==input.connectivities.size());
+    std::set<std::string> ids, nonmotor_ids;
+    for(const auto& curve:output.connectivity_curves) {
+        CHECK(ids.insert(curve.id).second);
+        if(curve.motor_logic==isg::MotorLogicType::NonMotorLogic) nonmotor_ids.insert(curve.id);
+    }
+    CHECK((nonmotor_ids==std::set<std::string>{"48","56"}));
+    for(const auto* id:{"14","22","40"}) {
+        const auto curve=std::find_if(output.connectivity_curves.begin(),output.connectivity_curves.end(),
+            [&](const isg::ConnectivityCurve& c){return c.id==id;});
+        REQUIRE(curve!=output.connectivity_curves.end());
+        CHECK(curve->motor_logic==isg::MotorLogicType::MotorLogic);
+        CHECK(curve->motor_lane==isg::MotorLaneType::NonMotorLane);
+        CHECK(std::any_of(generator.lastReport().warnings.begin(),generator.lastReport().warnings.end(),
+            [&](const std::string& warning){return warning.find("Connectivity "+std::string(id)+
+                " reassigned to motor logic:")!=std::string::npos;}));
+    }
+    // 与不传入机动曲线的独立生成逐点对照，证明后续机动处理没有改写优先非机动几何。
+    auto nonmotor=input;
+    nonmotor.connectivities.erase(std::remove_if(nonmotor.connectivities.begin(),nonmotor.connectivities.end(),
+        [&](const isg::Connectivity& c){return nonmotor_ids.count(c.id)==0;}),nonmotor.connectivities.end());
+    auto backbone=isg::NonMotorBackboneExtractor("").run(input);
+    auto expected=isg::NonMotorConnectivityGenerator().generate(nonmotor,{},backbone);
+    isg::ElevationInterpolator(expected,nonmotor);
+    for(const auto& curve:expected) {
+        const auto actual=std::find_if(output.connectivity_curves.begin(),output.connectivity_curves.end(),
+            [&](const isg::ConnectivityCurve& c){return c.id==curve.id;});
+        REQUIRE(actual!=output.connectivity_curves.end());
+        CHECK(actual->geometry.points==curve.geometry.points);
+    }
+    for(size_t i=0;i<input.connectivities.size();++i) {
+        CHECK(input.connectivities[i].motor_lane==input_copy.connectivities[i].motor_lane);
+        CHECK(input.connectivities[i].fixed_shape==input_copy.connectivities[i].fixed_shape);
+    }
+}
+
+TEST_CASE("216919975 right-turn yield endpoints without right-side groups use motor logic",
+          "[routing][right-special]") {
+    const auto input = isg::IntersectionIO::loadFromFile(
+        std::string(PROJECT_ROOT_DIR) + "/datas/216919975_100001191.json");
+    const auto motor = isg::ConnectivityMotorLogicFilter(input, true);
+    const auto nonmotor = isg::ConnectivityMotorLogicFilter(input, false);
+    // 29没有提右端，也必须进入机动；固定完整分区，避免只覆盖8/27/43。
+    std::set<std::string> nonmotor_ids;
+    for (const auto& conn : nonmotor.connectivities) nonmotor_ids.insert(conn.id);
+    CHECK((nonmotor_ids == std::set<std::string>{"14", "22", "40", "48", "56"}));
+    CHECK(motor.connectivities.size() + nonmotor.connectivities.size() == input.connectivities.size());
+    for (const auto* id : {"8", "27", "43"}) {
+        const auto original = std::find_if(input.connectivities.begin(), input.connectivities.end(),
+            [&](const isg::Connectivity& conn) { return conn.id == id; });
+        REQUIRE(original != input.connectivities.end());
+        REQUIRE(original->turn_type == isg::ConnTurnType::TurnRight);
+        CHECK(original->motor_lane == isg::MotorLaneType::NonMotorLane);
+        CHECK(isg::isYieldRightLane(original->entry_lane_id, input) !=
+              isg::isYieldRightLane(original->exit_lane_id, input));
+        CHECK((isg::isYieldRightLane(original->entry_lane_id, input) ||
+               isg::isYieldRightLane(original->exit_lane_id, input)));
+        CHECK(isg::countRightSideGroups(*original, isg::GroupRole::Entry, input) +
+              isg::countRightSideGroups(*original, isg::GroupRole::Exit, input) == 0);
+        CHECK(std::any_of(motor.connectivities.begin(), motor.connectivities.end(),
+            [&](const isg::Connectivity& conn) { return conn.id == id; }));
+        CHECK(std::none_of(nonmotor.connectivities.begin(), nonmotor.connectivities.end(),
+            [&](const isg::Connectivity& conn) { return conn.id == id; }));
+    }
+}
+
+TEST_CASE("CON_NUM is yield-right only when its numeric value is positive", "[routing][right-special]") {
+    auto input = rightTurnRoutingInput(0, 0);
+    const auto check = [&](const std::string& value, bool expected) {
+        input.lanes[0].attrs["CON_NUM"] = value;
+        CHECK(isg::isYieldRightLane(input.lanes[0].id, input) == expected);
+    };
+    check("1", true);
+    check("2.5", true);
+    check(" 0.5 ", true);
+    check("0", false);
+    check("-1", false);
+    check("nan", false);
+    check("invalid", false);
+    input.lanes[0].attrs.erase("CON_NUM");
+    CHECK_FALSE(isg::isYieldRightLane(input.lanes[0].id, input));
+}
+
+// 等角周边构型给出独立已知顺序，同时覆盖进入/退出两类中间组及跨角度零点。
+TEST_CASE("right-turn intervening groups follow the counter-clockwise open interval", "[routing][right-special]") {
+    isg::IntersectionInput input;
+    for(int i=0;i<8;++i) {
+        const isg::Vec2d point(10*std::cos(i*isg::PI/4),10*std::sin(i*isg::PI/4));
+        const auto id="ring-"+std::to_string(i);
+        const bool entry=i%2==0;
+        input.lanes.push_back(makeLane(id,entry ? point*1.1 : point,entry ? point : point*1.1));
+        isg::LaneGroup group; group.id=id; group.role=entry ? isg::GroupRole::Entry : isg::GroupRole::Exit;
+        group.lanes={id}; input.lane_groups.push_back(group);
+    }
+    isg::Connectivity c; c.id="right"; c.enterGroupId="ring-0"; c.exitGroupId="ring-3";
+    c.entry_lane_id="ring-0"; c.exit_lane_id="ring-3";
+    c.turn_type=isg::ConnTurnType::TurnRight; c.motor_lane=isg::MotorLaneType::NonMotorLane;
+    input.connectivities={c};
+    for(double angle:{0.0,0.7,2.4,5.9}) {
+        auto changed=input; transformRoutingLanes(changed,angle,{230,-170});
+        std::reverse(changed.lanes.begin(),changed.lanes.end());
+        std::reverse(changed.lane_groups.begin(),changed.lane_groups.end());
+        // 重复车道和完全重复组不改变中心权重及周边顺序。
+        for(auto& g:changed.lane_groups) g.lanes.push_back(g.lanes[0]);
+        changed.lane_groups.push_back(changed.lane_groups[0]);
+        CHECK((isg::interveningRightTurnGroups(c,changed)==std::vector<isg::LaneGroupId>{"ring-1","ring-2"}));
+        // 右侧途经组存在时直接走非机动，不要求提右。
+        CHECK(isg::ConnectivityMotorLogicFilter(changed,false).connectivities.size()==1);
+    }
+    c.enterGroupId="ring-6"; c.exitGroupId="ring-1";
+    CHECK((isg::interveningRightTurnGroups(c,input)==std::vector<isg::LaneGroupId>{"ring-7","ring-0"}));
+    c.enterGroupId="ring-0";
+    CHECK(isg::interveningRightTurnGroups(c,input).empty());
+    c.exitGroupId="missing"; CHECK(isg::interveningRightTurnGroups(c,input).empty());
+    c.exitGroupId=c.enterGroupId; CHECK(isg::interveningRightTurnGroups(c,input).empty());
+    // 同位置组不能充当途经组，空组或位于中心的组不能制造角度。
+    input.lane_groups.push_back(input.lane_groups[0]); input.lane_groups.back().id="same-position";
+    c.exitGroupId="same-position"; CHECK(isg::interveningRightTurnGroups(c,input).empty());
+    isg::LaneGroup empty; empty.id="empty"; empty.lanes={"missing"}; input.lane_groups.push_back(empty);
+    CHECK(isg::interveningRightTurnGroups(c,input).empty());
+    auto degenerate=rightTurnRoutingInput(0,0);
+    degenerate.lanes.push_back(makeLane("center",{4,-1},{5,0}));
+    isg::LaneGroup center; center.id="center"; center.role=isg::GroupRole::Entry; center.lanes={"center"};
+    degenerate.lane_groups.push_back(center);
+    CHECK(isg::interveningRightTurnGroups(degenerate.connectivities[0],degenerate).empty());
+    degenerate.connectivities[0].enterGroupId="center";
+    CHECK(isg::interveningRightTurnGroups(degenerate.connectivities[0],degenerate).empty());
+}
+
+// 非提右外围直行走机动；任一端提右或右侧任一角色有组时仍按原直行规则分流。
+TEST_CASE("perimeter nonmotor straights reserve motor geometry while yield endpoints keep their routing",
+          "[routing][straight-gap]") {
+    using namespace isg;
+    for (int entries:{0,1}) for (int exits:{0,1}) for (bool yield:{false,true}) {
+        auto input=rightTurnRoutingInput(entries,exits);
+        auto& c=input.connectivities.front(); c.turn_type=ConnTurnType::Straight;
+        if (yield) input.lanes[0].attrs["CON_NUM"]="1";
+        SafetyIsland island; island.geometry.outer={{1,1},{2,1},{2,2},{1,2}};
+        input.safety_islands.push_back(island);
+        CHECK(usesMotorStraightBackboneGap(c,input)==(!yield && entries+exits==0));
+        CHECK(ConnectivityMotorLogicFilter(input,true).connectivities.size()==size_t(!yield && entries+exits==0));
+        CHECK(ConnectivityMotorLogicFilter(input,false).connectivities.size()==size_t(yield || entries+exits>0));
+        auto moved=input; transformRoutingLanes(moved,0.81,{400,-260});
+        CHECK(usesMotorStraightBackboneGap(moved.connectivities[0],moved)==(!yield && entries+exits==0));
+        auto exit_yield=input;exit_yield.lanes[1].attrs["CON_NUM"]="1";
+        CHECK_FALSE(usesMotorStraightBackboneGap(exit_yield.connectivities[0],exit_yield));
+        CHECK(ConnectivityMotorLogicFilter(exit_yield,false).connectivities.size()==1);
+        auto missing=input; missing.connectivities[0].enterGroupId="missing";
+        CHECK_FALSE(usesMotorStraightBackboneGap(missing.connectivities[0],missing));
+        auto mixed=input; mixed.lanes[0].motor_lane=MotorLaneType::MotorLane;
+        CHECK_FALSE(usesMotorStraightBackboneGap(mixed.connectivities[0],mixed));
+        auto motor=input; motor.connectivities[0].motor_lane=MotorLaneType::MotorLane;
+        CHECK_FALSE(usesMotorStraightBackboneGap(motor.connectivities[0],motor));
+    }
+}
+
+// 提右优先条件必须同时落在同一端：非机动属性与提右标记不能分别从两端拼凑。
+TEST_CASE("straight routing accepts a yield-right nonmotor lane at either endpoint", "[routing][straight-yield]") {
+    for(bool entry_nm:{false,true}) for(bool exit_nm:{false,true})
+        for(bool entry_yield:{false,true}) for(bool exit_yield:{false,true}) {
+        INFO("entry nm/yield="<<entry_nm<<'/'<<entry_yield<<" exit="<<exit_nm<<'/'<<exit_yield);
+        auto input=rightTurnRoutingInput(0,0);
+        input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+        input.lanes[0].motor_lane=entry_nm ? isg::MotorLaneType::NonMotorLane : isg::MotorLaneType::MotorLane;
+        input.lanes[1].motor_lane=exit_nm ? isg::MotorLaneType::NonMotorLane : isg::MotorLaneType::MotorLane;
+        if(entry_yield) input.lanes[0].attrs["CON_NUM"]="1";
+        if(exit_yield) input.lanes[1].attrs["CON_NUM"]="1";
+        const bool expected=(entry_nm && entry_yield) || (exit_nm && exit_yield);
+        // 提右保持原优先口径，外围直行替换不适用于任一端提右的场景。
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.size()==size_t(expected));
+        CHECK(isg::ConnectivityMotorLogicFilter(input,true).connectivities.size()==size_t(!expected));
+        CHECK(isg::isYieldRightLane(input.connectivities[0],input)==entry_yield);
+        CHECK(isg::isYieldRightLane(input.connectivities[0].exit_lane_id,input)==exit_yield);
+        // 连通声明为机动车时仍优先走机动，不被端部非机动属性覆盖。
+        input.connectivities[0].motor_lane=isg::MotorLaneType::MotorLane;
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+    }
+    auto missing=rightTurnRoutingInput(0,0);
+    missing.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    missing.connectivities[0].exit_lane_id="missing";
+    CHECK_FALSE(isg::isYieldRightLane(missing.connectivities[0].exit_lane_id,missing));
+    CHECK(isg::ConnectivityMotorLogicFilter(missing,false).connectivities.empty());
+}
+
+TEST_CASE("straight yield-right priority precedes island gates and preserves ordinary routing", "[routing][straight-yield]") {
+    for(bool qualifying_entry:{true,false}) {
+        auto input=rightTurnRoutingInput(0,0);
+        input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+        input.lanes[qualifying_entry ? 0 : 1].attrs["CON_NUM"]="1";
+        input.lanes[qualifying_entry ? 1 : 0].motor_lane=isg::MotorLaneType::MotorLane;
+        isg::SafetyIsland distant; distant.geometry.outer={{100,100},{105,100},{105,105},{100,105}};
+        input.safety_islands.push_back(distant);
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.size()==1);
+        // CON_NUM为零不满足提右条件，普通直行继续按原有机非/安全岛门槛分流。
+        input.lanes[qualifying_entry ? 0 : 1].attrs["CON_NUM"]="0";
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+        input.lanes[qualifying_entry ? 0 : 1].attrs.clear();
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+    }
+    auto ordinary=rightTurnRoutingInput(0,0);
+    ordinary.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    isg::SafetyIsland nearby; nearby.geometry.outer={{1,1},{2,1},{2,2},{1,2}};
+    ordinary.safety_islands.push_back(nearby);
+    CHECK(isg::ConnectivityMotorLogicFilter(ordinary,false).connectivities.empty());
+    auto with_right_group=rightTurnRoutingInput(1,0);
+    with_right_group.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    with_right_group.safety_islands.push_back(nearby);
+    CHECK(isg::ConnectivityMotorLogicFilter(with_right_group,false).connectivities.size()==1);
+    ordinary.safety_islands.clear();
+    CHECK(isg::ConnectivityMotorLogicFilter(ordinary,false).connectivities.empty());
+    // 右转两端均提右且没有右侧途经组时按机动。
+    ordinary.connectivities[0].turn_type=isg::ConnTurnType::TurnRight;
+    for(auto& lane:ordinary.lanes) lane.attrs["CON_NUM"]="1";
+    CHECK(isg::ConnectivityMotorLogicFilter(ordinary,false).connectivities.empty());
+}
+
+TEST_CASE("216863072 straight yield-right routing includes connections 6 and 31", "[routing][straight-yield]") {
+    const auto input=isg::IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216863072_100002096.json");
+    const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
+    const auto motor=isg::ConnectivityMotorLogicFilter(input,true);
+    std::set<std::string> ids;
+    for(const auto& c:nonmotor.connectivities) ids.insert(c.id);
+    CHECK((ids==std::set<std::string>{"6","13","14","19","23","27","28","31","37","40","43"}));
+    CHECK(motor.connectivities.size()==32);
+    for(const auto& c:motor.connectivities) CHECK(ids.count(c.id)==0);
+    CHECK(motor.connectivities.size()+nonmotor.connectivities.size()==input.connectivities.size());
+    // 非机动声明和共享端部车道属性原样保留，由新优先条件负责选择生成器。
+    CHECK(input.findLane("43192027")->motor_lane==isg::MotorLaneType::MotorLane);
+    CHECK(input.findLane("43191717")->motor_lane==isg::MotorLaneType::MotorLane);
+    for(const auto* id:{"6","31"}) {
+        const auto found=std::find_if(nonmotor.connectivities.begin(),nonmotor.connectivities.end(),
+            [&](const isg::Connectivity& c) {return c.id==id;});
+        REQUIRE(found!=nonmotor.connectivities.end());
+        CHECK(found->motor_lane==isg::MotorLaneType::NonMotorLane);
+        CHECK(found->turn_type==isg::ConnTurnType::Straight);
+    }
+}
+
+// 使用解析圆弧和独立线段距离检查形态；不能仅验证抽稀器自己的误差估计。
+TEST_CASE("nonmotor point thinning adapts to curvature and removes short tails", "[thinning]") {
+    const auto allow=[](const isg::Vec3d&,const isg::Vec3d&) {return true;};
+    double previous_average=0;
+    for(double radius:{1.0,3.0,10.0}) {
+        isg::LineString2d dense;
+        for(int i=0;i<=400;++i) {
+            const double angle=isg::PI*0.5*i/400;
+            dense.points.push_back({radius*std::cos(angle),radius*std::sin(angle),2.0+i/400.0});
+        }
+        const auto result=isg::nonmotor_detail::thinNonmotorPolyline(dense,0.2,0.01,{0,1},{-1,0},true,allow);
+        REQUIRE(result.feasible); REQUIRE(result.geometry.points.size()<dense.points.size());
+        CHECK(result.geometry.points.front()==dense.points.front());
+        CHECK(result.geometry.points.back()==dense.points.back());
+        // 半径越大曲率越小，允许的平均弦长应增大，不能退化成固定间隔重采样。
+        const double average=radius*isg::PI*0.5/(result.geometry.points.size()-1);
+        CHECK(average>previous_average); previous_average=average;
+        for(size_t i=1;i<result.geometry.points.size();++i)
+            CHECK((result.geometry.points[i].xy()-result.geometry.points[i-1].xy()).norm()>0.2);
+        for(const auto& point:dense.points) {
+            double distance=1e100;
+            for(size_t i=1;i<result.geometry.points.size();++i)
+                distance=std::min(distance,isg::pointToSegment(point.xy(),result.geometry.points[i-1],result.geometry.points[i]).first);
+            CHECK(distance<=0.010001);
+        }
+    }
+    isg::LineString2d tail; tail.points={{0,0,1},{0.2,0,2},{0.4,0,3},{0.6,0,4},{0.61,0,4.05}};
+    const auto short_tail=isg::nonmotor_detail::thinNonmotorPolyline(tail,0.2,0.01,{1,0},{1,0},true,allow);
+    REQUIRE(short_tail.feasible); REQUIRE(short_tail.geometry.points.size()<tail.points.size());
+    CHECK(short_tail.geometry.points.front()==tail.points.front()); CHECK(short_tail.geometry.points.back()==tail.points.back());
+    for(size_t i=1;i<short_tail.geometry.points.size();++i)
+        CHECK((short_tail.geometry.points[i].xy()-short_tail.geometry.points[i-1].xy()).norm()>0.2);
+    // 固定端点本身相距不足20cm且没有中间路径时，不能谎报满足点距要求。
+    tail.points={{0,0},{0.15,0}};
+    CHECK_FALSE(isg::nonmotor_detail::thinNonmotorPolyline(tail,0.2,0.01,{1,0},{1,0},true,allow).feasible);
+}
+
+TEST_CASE("nonmotor thinning respects candidate segment constraints", "[thinning]") {
+    isg::LineString2d line; line.points={{0,0},{0.4,0},{0.4,0.4},{0.8,0.4}};
+    // 关闭允许偏离的捷径后，原始折角仍可保留，且不能跨过障碍禁区抄近路。
+    const auto axis_only=[](const isg::Vec3d& a,const isg::Vec3d& b) {
+        return std::abs(a.x()-b.x())<1e-9 || std::abs(a.y()-b.y())<1e-9;
+    };
+    const auto result=isg::nonmotor_detail::thinNonmotorPolyline(line,0.2,0.1,{1,0},{1,0},false,axis_only);
+    REQUIRE(result.feasible); CHECK(result.geometry.points==line.points);
+}
+
+TEST_CASE("right-side counting handles invalid ordering duplicate lanes and rigid transforms", "[routing]") {
+    auto input=rightTurnRoutingInput(2,0);
+    input.lanes[0].attrs["CON_NUM"]="1";
+    auto left=makeLane("left",{-2,-10},{-2,0}); left.laneOrder=-1;
+    input.lanes.push_back(left); input.lane_groups[0].lanes={"left","entry","left","entry"};
+    auto exit_left=makeLane("exit-left",{10,2},{20,2}); exit_left.laneOrder=-1;
+    input.lanes.push_back(exit_left); input.lane_groups[1].lanes={"exit-left","exit"};
+    // 额外候选组重心在连线上方；重复南侧车道不能把它错误加权到右侧。
+    auto a=makeLane("weighted-a",{8,-2},{8,-1}), b=makeLane("weighted-b",{8,3},{8,4});
+    input.lanes.push_back(a); input.lanes.push_back(b);
+    isg::LaneGroup weighted; weighted.id="weighted"; weighted.role=isg::GroupRole::Entry;
+    weighted.lanes={a.id,a.id,a.id,a.id,a.id,a.id,b.id}; input.lane_groups.push_back(weighted);
+    for (int order : {-1,0,1}) {
+        auto ordered=input;
+        for (auto& lane:ordered.lanes) lane.laneOrder=order;
+        for (double angle:{0.0,0.7,2.4}) {
+            auto changed=ordered; transformRoutingLanes(changed,angle,{230,-170});
+            std::reverse(changed.lanes.begin(),changed.lanes.end());
+            for(auto& g:changed.lane_groups) std::reverse(g.lanes.begin(),g.lanes.end());
+            REQUIRE(isg::getRightmostLane("entry-group",changed));
+            REQUIRE(isg::getRightmostLane("exit-group",changed));
+            CHECK(isg::getRightmostLane("entry-group",changed)->id=="entry");
+            CHECK(isg::getRightmostLane("exit-group",changed)->id=="exit");
+            CHECK(isg::countRightSideGroups(changed.connectivities[0],isg::GroupRole::Entry,changed)==2);
+            CHECK(isg::countRightSideGroups(changed.connectivities[0],isg::GroupRole::Exit,changed)==0);
+            CHECK(isg::ConnectivityMotorLogicFilter(changed,false).connectivities.size()==1);
+        }
+    }
+    // 非负有效且唯一最大的显式序号优先于几何回退。
+    for(auto& lane:input.lanes) if(lane.id=="entry" || lane.id=="left")
+        lane.laneOrder=lane.id=="left" ? 2 : 0;
+    CHECK(isg::getRightmostLane("entry-group",input)->id=="left");
+}
+
+TEST_CASE("right-side counting excludes the baseline and handles missing references", "[routing]") {
+    auto input=rightTurnRoutingInput(1,0);
+    input.lanes[0].attrs["CON_NUM"]="1";
+    auto on=makeLane("on-baseline",{4,-1},{4,0}); input.lanes.push_back(on);
+    isg::LaneGroup g; g.id="on-group"; g.role=isg::GroupRole::Entry; g.lanes={on.id}; input.lane_groups.push_back(g);
+    CHECK(isg::countRightSideGroups(input.connectivities[0],isg::GroupRole::Entry,input)==1);
+    // 有右侧途经组时走非机动，同一周边位置不另算途经组。
+    CHECK_FALSE(isg::interveningRightTurnGroups(input.connectivities[0],input).empty());
+    CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.size()==1);
+    input.connectivities[0].enterGroupId="missing";
+    CHECK(isg::countRightSideGroups(input.connectivities[0],isg::GroupRole::Entry,input)==0);
+    CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+    input=rightTurnRoutingInput(2,0);
+    input.lanes[0].attrs["CON_NUM"]="1";
+    input.lanes[1].geometry.points={{0,0},{10,0}};
+    CHECK(isg::countRightSideGroups(input.connectivities[0],isg::GroupRole::Entry,input)==0);
+    CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+}
+
+// U形凹口两侧的组位于进出端点弦的左侧，但沿真实周边必须经过，中心角排序也会漏组。
+TEST_CASE("right-side traversal follows concave perimeter independently of chord and radial order",
+          "[routing][right-perimeter]") {
+    auto input=rightTurnRoutingInput(0,0);
+    input.area.geometry.outer={{0,0},{12,0},{12,12},{8,12},{8,4},{4,4},{4,12},{0,12}};
+    input.lanes[0].geometry.points={{10,14},{10,12}};
+    input.lanes[1].geometry.points={{2,12},{2,14}};
+    const auto add=[&](const std::string& id,isg::GroupRole role,const isg::Vec2d& point) {
+        auto lane=makeLane(id,point,point+isg::Vec2d(0,1));
+        if(role==isg::GroupRole::Entry) std::reverse(lane.geometry.points.begin(),lane.geometry.points.end());
+        input.lanes.push_back(lane);
+        isg::LaneGroup g; g.id=id; g.role=role; g.lanes={id,id}; input.lane_groups.push_back(g);
+    };
+    add("notch-right",isg::GroupRole::Exit,{8,8});
+    add("notch-left",isg::GroupRole::Entry,{4,8});
+    add("outside",isg::GroupRole::Entry,{6,0});
+    const std::vector<isg::LaneGroupId> expected={"notch-right","notch-left"};
+    for(double angle:{0.0,0.7,2.4}) for(bool reverse:{false,true}) for(int start:{0,3,7}) {
+        auto changed=input; transformRoutingLanes(changed,angle,{10000,-25000});
+        auto& ring=changed.area.geometry.outer;
+        std::rotate(ring.begin(),ring.begin()+start,ring.end());
+        if(reverse) std::reverse(ring.begin(),ring.end());
+        ring.push_back(ring.front()); // 允许显式闭环和相邻重复顶点。
+        ring.insert(ring.begin()+2,ring[1]);
+        std::reverse(changed.lane_groups.begin(),changed.lane_groups.end());
+        changed.lane_groups.push_back(changed.lane_groups.front());
+        const auto traversal=isg::rightSideGroupTraversal(changed.connectivities[0],changed);
+        REQUIRE(traversal.valid); CHECK(traversal.groups==expected);
+        CHECK(isg::countRightSideGroups(changed.connectivities[0],isg::GroupRole::Entry,changed)==1);
+        CHECK(isg::countRightSideGroups(changed.connectivities[0],isg::GroupRole::Exit,changed)==1);
+        for(bool entry_yield:{false,true}) for(bool exit_yield:{false,true}) {
+            changed.lanes[0].attrs["CON_NUM"]=entry_yield ? "1" : "0";
+            changed.lanes[1].attrs["CON_NUM"]=exit_yield ? "1" : "0";
+            CHECK(isg::ConnectivityMotorLogicFilter(changed,false).connectivities.size()==1);
+            CHECK(isg::ConnectivityMotorLogicFilter(changed,true).connectivities.empty());
+        }
+        changed.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+        changed.lanes[0].attrs.clear(); changed.lanes[1].attrs.clear();
+        CHECK_FALSE(isg::usesMotorStraightBackboneGap(changed.connectivities[0],changed));
+    }
+    // 缺少输入面时才使用角度回退；凹形有面数据不能走该回退。
+    auto without_area=input; without_area.area.geometry.outer.clear();
+    CHECK(isg::interveningRightTurnGroups(without_area.connectivities[0],without_area)!=expected);
+    // 凹口中线到两侧等距，顺序不确定；不允许用无效的0计数选入外围直行补缝。
+    add("ambiguous",isg::GroupRole::Entry,{6,8});
+    CHECK_FALSE(isg::rightSideGroupTraversal(input.connectivities[0],input).valid);
+    input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    CHECK_FALSE(isg::usesMotorStraightBackboneGap(input.connectivities[0],input));
+    input.area.geometry.outer={{0,0},{6,0},{12,0}};
+    CHECK_FALSE(isg::rightSideGroupTraversal(input.connectivities[0],input).valid);
+}
+
+TEST_CASE("216784982 right-turn routing is invariant under translation and rotation", "[routing]") {
+    const auto input=isg::IntersectionIO::loadFromFile(
+        std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
+    const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
+    std::set<std::string> expected;
+    for(const auto& c:nonmotor.connectivities) expected.insert(c.id);
+    // 六条直行及右侧有组的22/106走非机动，不再要求提右。
+    CHECK((expected==std::set<std::string>{"9","22","36","39","50","59","74","106"}));
+    for(const auto& c:input.connectivities) if(c.motor_lane==isg::MotorLaneType::NonMotorLane &&
+        c.turn_type==isg::ConnTurnType::TurnRight) {
+        INFO("right turn="<<c.id);
+        const auto traversal=isg::rightSideGroupTraversal(c,input);
+        CHECK(expected.count(c.id)==size_t(traversal.valid && !traversal.groups.empty()));
+        if(c.id=="22" || c.id=="106") {
+            const auto traversal=isg::rightSideGroupTraversal(c,input);
+            REQUIRE(traversal.valid);
+            CHECK(traversal.groups==(c.id=="22" ? std::vector<isg::LaneGroupId>{"43103036","43107602"} :
+                std::vector<isg::LaneGroupId>{"415","429"}));
+            CHECK(isg::countRightSideGroups(c,isg::GroupRole::Entry,input)==1);
+            CHECK(isg::countRightSideGroups(c,isg::GroupRole::Exit,input)==1);
+            for(bool yield:{false,true}) {
+                auto changed=input;
+                for(auto& lane:changed.lanes) lane.attrs.erase("CON_NUM");
+                for(auto& lane:changed.lanes) if(lane.id==c.entry_lane_id && yield) lane.attrs["CON_NUM"]="1";
+                changed.connectivities={c};
+                CHECK(isg::ConnectivityMotorLogicFilter(changed,false).connectivities.size()==1);
+                CHECK(isg::ConnectivityMotorLogicFilter(changed,true).connectivities.empty());
+            }
+        }
+    }
+    for(double angle:{0.0,0.7,2.4}) {
+        auto changed=input;
+        transformRoutingLanes(changed,angle,{100,-250});
+        // 安全岛也随车道刚体移动，以保持直行门槛距离。
+        const double cs=std::cos(angle),sn=std::sin(angle);
+        for(auto& island:changed.safety_islands) for(auto& p:island.geometry.outer) {
+            const double x=p.x(),y=p.y();p.x()=cs*x-sn*y+100;p.y()=sn*x+cs*y-250;
+        }
+        std::reverse(changed.lanes.begin(),changed.lanes.end());
+        for(auto& group:changed.lane_groups) std::reverse(group.lanes.begin(),group.lanes.end());
+        std::set<std::string> actual;
+        for(const auto& c:isg::ConnectivityMotorLogicFilter(changed,false).connectivities) actual.insert(c.id);
+        CHECK(actual==expected);
+        CHECK(isg::ConnectivityMotorLogicFilter(changed,true).connectivities.size()+actual.size()==input.connectivities.size());
+    }
+}
 
 TEST_CASE("nonmotor connectivity follows the counter-clockwise backbone") {
     isg::IntersectionInput input;
@@ -43,7 +908,7 @@ TEST_CASE("nonmotor connectivity follows the counter-clockwise backbone") {
     connection.id = "nm-1";
     connection.entry_lane_id = "entry";
     connection.exit_lane_id = "exit";
-    connection.lane_type = isg::MotorLaneType::NonMotorLane;
+    connection.motor_lane = isg::MotorLaneType::NonMotorLane;
     input.connectivities.push_back(connection);
 
     isg::NonMotorBackbone backbone;
@@ -71,7 +936,7 @@ TEST_CASE("nonmotor U-turn selects the shorter backbone direction") {
     connection.entry_lane_id = "entry-u";
     connection.exit_lane_id = "exit-u";
     connection.turn_type = isg::ConnTurnType::UTurnLeft;
-    connection.lane_type = isg::MotorLaneType::NonMotorLane;
+    connection.motor_lane = isg::MotorLaneType::NonMotorLane;
     input.connectivities.push_back(connection);
 
     isg::NonmotorConifg config;
@@ -99,7 +964,7 @@ TEST_CASE("nonmotor attachment uses the nearest branch intersection when offsets
     connection.id = "nm-branch-attachment";
     connection.entry_lane_id = "entry-branch";
     connection.exit_lane_id = "exit-ring";
-    connection.lane_type = isg::MotorLaneType::NonMotorLane;
+    connection.motor_lane = isg::MotorLaneType::NonMotorLane;
     input.connectivities.push_back(connection);
 
     isg::NonmotorConifg config;
@@ -138,7 +1003,7 @@ TEST_CASE("nonmotor attachment ignores backbone intersections behind the lane en
     connection.id = "nm-ray-direction";
     connection.entry_lane_id = "entry-ray";
     connection.exit_lane_id = "exit-ray";
-    connection.lane_type = isg::MotorLaneType::NonMotorLane;
+    connection.motor_lane = isg::MotorLaneType::NonMotorLane;
     input.connectivities.push_back(connection);
 
     isg::NonmotorConifg config;
@@ -219,7 +1084,7 @@ TEST_CASE("nonmotor connectivity reports obstacle and fence violations") {
     connection.id = "nm-2";
     connection.entry_lane_id = "entry";
     connection.exit_lane_id = "exit";
-    connection.lane_type = isg::MotorLaneType::NonMotorLane;
+    connection.motor_lane = isg::MotorLaneType::NonMotorLane;
     input.connectivities.push_back(connection);
     isg::Obstacle obstacle;
     obstacle.geometry.outer = {isg::Vec3d(4, -1), isg::Vec3d(6, -1), isg::Vec3d(6, 1), isg::Vec3d(4, 1)};
@@ -244,7 +1109,7 @@ TEST_CASE("nonmotor connectivity preserves an explicitly fixed shape") {
     connection.id = "nm-fixed";
     connection.entry_lane_id = "entry";
     connection.exit_lane_id = "exit";
-    connection.lane_type = isg::MotorLaneType::NonMotorLane;
+    connection.motor_lane = isg::MotorLaneType::NonMotorLane;
     connection.fixed_shape = true;
     connection.geometry.points = {isg::Vec3d(-1, 5, 7), isg::Vec3d(11, 5, 8)};
     input.connectivities.push_back(connection);
@@ -285,7 +1150,7 @@ void addBottomConnection(isg::IntersectionInput& input,const std::string& id,dou
     const auto en="entry-"+id, ex="exit-"+id;
     input.lanes.push_back(makeLane(en,{start,-10},{start,-1}));
     input.lanes.push_back(makeLane(ex,{end,-1},{end,-10}));
-    isg::Connectivity c; c.id=id; c.entry_lane_id=en; c.exit_lane_id=ex; c.lane_type=isg::MotorLaneType::NonMotorLane;
+    isg::Connectivity c; c.id=id; c.entry_lane_id=en; c.exit_lane_id=ex; c.motor_lane=isg::MotorLaneType::NonMotorLane;
     if (start>end) c.turn_type=isg::ConnTurnType::UTurnLeft; input.connectivities.push_back(c);
 }
 
@@ -298,6 +1163,35 @@ double ordinateAtX(const isg::LineString2d& line, double x) {
     }
     return std::numeric_limits<double>::quiet_NaN();
 }
+}
+
+// 单条普通非机动使用者也必须避开已保留的机动直行来源，且不能改变来源或固定形态。
+TEST_CASE("a sole nonmotor backbone consumer avoids the reserved motor straight without moving its source",
+          "[straight-gap][routing][priority]") {
+    using namespace isg;
+    IntersectionInput input; addBottomConnection(input,"consumer",4,16);
+    auto backbone=layoutRing();
+    ConnectivityCurve source;source.id="source";source.geometry.points={{0,0,2},{20,0,3}};
+    source.motor_lane=MotorLaneType::NonMotorLane;
+    backbone.straight_gap_sources.push_back(source);
+    const auto curves=NonMotorConnectivityGenerator().generate(input,{},backbone);
+    REQUIRE(curves.size()==1);CHECK(curves[0].status==CurveStatus::OK);
+    CHECK(sharedLength(curves[0].geometry,source.geometry)<1e-6);
+    CHECK(std::abs(ordinateAtX(curves[0].geometry,10))>0.1);
+    CHECK(backbone.straight_gap_sources[0].geometry.points==source.geometry.points);
+    CHECK(curves[0].geometry.points.front()==input.lanes[0].geometry.points.back());
+    CHECK(curves[0].geometry.points.back()==input.lanes[1].geometry.points.front());
+    const auto repeated=NonMotorConnectivityGenerator().generate(input,{source},backbone);
+    REQUIRE(repeated.size()==1);CHECK(repeated[0].geometry.points==curves[0].geometry.points);
+    auto fixed=input;fixed.connectivities[0].fixed_shape=true;fixed.connectivities[0].geometry=curves[0].geometry;
+    const auto kept=NonMotorConnectivityGenerator().generate(fixed,{},backbone);
+    REQUIRE(kept.size()==1);CHECK(kept[0].status==CurveStatus::OK);
+    CHECK(kept[0].geometry.points==fixed.connectivities[0].geometry.points);
+    fixed.connectivities[0].geometry.points={{4,-1,2},{4,0,2},{16,0,3},{16,-1,3}};
+    const auto blocked=NonMotorConnectivityGenerator().generate(fixed,{},backbone);
+    REQUIRE(blocked.size()==1);CHECK(blocked[0].status==CurveStatus::Infeasible);
+    CHECK(blocked[0].geometry.points==fixed.connectivities[0].geometry.points);
+    CHECK(blocked[0].violation.reason.find("motor overlap conflict: source")!=std::string::npos);
 }
 
 // 长直共享骨干中部必须保持左右居中，不能被首尾切向整段拉向路口内侧。
@@ -390,7 +1284,7 @@ TEST_CASE("nonmotor layout separates three identical two-anchor backbone paths")
     for (const auto& c:curves) { const auto& p=c.geometry.points; REQUIRE(p.size()>6);
         CHECK(p.front().xy().isApprox(isg::Vec2d(4,-1))); CHECK(p.back().xy().isApprox(isg::Vec2d(16,-1)));
         const auto first=(p[1].xy()-p[0].xy()).normalized(),last=(p.back().xy()-p[p.size()-2].xy()).normalized();
-        // 0.2米采样弦只近似解析切向；解析G1由圆角控制点专项验证。
+        // 最终抽稀弦只近似解析切向；解析G1由圆角控制点专项验证。
         CHECK(first.dot(isg::Vec2d(0,1))>0.0); CHECK(last.dot(isg::Vec2d(0,-1))>0.0);
     }
     for (size_t i=0;i<curves.size();++i) for (size_t j=i+1;j<curves.size();++j) CHECK(sharedLength(effectiveBody(curves[i]),effectiveBody(curves[j]))<1e-6);
@@ -430,7 +1324,7 @@ TEST_CASE("nonmotor layout offsets attachment anchors together with the entire b
     }
 }
 
-// 斜向车道连接偏移后的骨干交点，首尾坐标与高程固定，0.2米采样弦接近车道切向。
+// 斜向车道连接偏移后的骨干交点，首尾坐标与高程固定，抽稀后保留车道切向及直段轨位。
 TEST_CASE("nonmotor layout connects shifted anchors to fixed oblique lane endpoints") {
     isg::IntersectionInput input;
     for (const auto& id : {"a", "b"}) addBottomConnection(input, id, 4, 16);
@@ -444,7 +1338,7 @@ TEST_CASE("nonmotor layout connects shifted anchors to fixed oblique lane endpoi
     for (size_t i = 0; i < curves.size(); ++i) {
         INFO(curves[i].id);
         const auto& points = curves[i].geometry.points;
-        REQUIRE(points.size() > 20);
+        REQUIRE(points.size() > 2);
         const double offset = i == 0 ? -0.15 : 0.15;
         CHECK(points.front() == isg::Vec3d(4,-5,2));
         CHECK(points.back() == isg::Vec3d(16,-5,1));
@@ -453,13 +1347,9 @@ TEST_CASE("nonmotor layout connects shifted anchors to fixed oblique lane endpoi
         const auto outgoing = input.exitPtDir(curves[i].exit_lane_id).second.normalized();
         CHECK((points[1].xy()-points.front().xy()).normalized().dot(incoming) > std::cos(2*isg::DEG2RAD));
         CHECK((points.back().xy()-points[points.size()-2].xy()).normalized().dot(outgoing) > std::cos(2*isg::DEG2RAD));
-        // 长直段可以只保留两端；非共线圆角采样必须不超过0.2米，不能以整段曲线替代直线。
-        for (size_t j = 1; j+1 < points.size(); ++j) {
-            const auto before = points[j].xy()-points[j-1].xy();
-            const auto after = points[j+1].xy()-points[j].xy();
-            if (std::abs(isg::cross2d(before.normalized(), after.normalized())) > 1e-7 && before.norm() < 1)
-                CHECK(before.norm() <= 0.20001);
-        }
+        // 最终输出使用曲率抽稀，内部圆角仍按0.2米弧长采样；输出相邻点须严格超过20cm。
+        for (size_t j = 1; j < points.size(); ++j)
+            CHECK((points[j].xy()-points[j-1].xy()).norm() > 0.2);
         CHECK(curves[i].status == isg::CurveStatus::OK);
     }
     // 车道共用端点的直线连接允许重用，有效骨干与转角仍不能正长度重叠。
@@ -521,7 +1411,8 @@ TEST_CASE("216863072 all effective nonmotor backbone segments are separated") {
     std::cout << "Layout generation: " << elapsed << " ms\n";
     CHECK(elapsed<15000);
     for (const auto& c:curves) std::cout << "Layout status " << c.id << " " << static_cast<int>(c.status) << " " << c.violation.reason << "\n";
-    REQUIRE(curves.size()==10);
+    // 任一端为提右非机动车道的直行6/31现在均进入非机动，原9条扩展为11条。
+    REQUIRE(curves.size()==11);
     for (const auto& curve : curves) {
         INFO("fixed lane endpoints: " << curve.id);
         const auto* entry_lane = nonmotor.findLane(curve.entry_lane_id);
@@ -652,14 +1543,14 @@ TEST_CASE("216863736 left turns recover the missing backbone ring") {
     }
 }
 
-TEST_CASE("216784982 preserves explicit nonmotor declarations when lane metadata is absent") {
+TEST_CASE("216784982 declared nonmotor geometry remains covered independently of routing") {
     const auto input = isg::IntersectionIO::loadFromFile(
         std::string(PROJECT_ROOT_DIR) + "/datas/216784982_110004764.json");
-    const auto nonmotor = isg::ConnectivityMotorLogicFilter(input, false);
+    const auto nonmotor = declaredNonmotorInput(input);
     REQUIRE(nonmotor.connectivities.size() == 13);
     CHECK(std::all_of(nonmotor.connectivities.begin(), nonmotor.connectivities.end(),
         [](const isg::Connectivity& connection) {
-            return connection.lane_type == isg::MotorLaneType::NonMotorLane;
+            return connection.motor_lane == isg::MotorLaneType::NonMotorLane;
         }));
     isg::NonMotorBackboneExtractor extractor(std::string(PROJECT_ROOT_DIR) + "/cmake-build-debug");
     auto backbone = extractor.run(input);
@@ -668,7 +1559,7 @@ TEST_CASE("216784982 preserves explicit nonmotor declarations when lane metadata
     const auto curves = isg::NonMotorConnectivityGenerator().generate(nonmotor, {}, backbone);
     REQUIRE(curves.size() == nonmotor.connectivities.size());
     CHECK(std::all_of(curves.begin(), curves.end(), [](const isg::ConnectivityCurve& curve) {
-        return curve.logic_type == isg::MotorLogicType::NonMotorLogic &&
+        return curve.motor_logic == isg::MotorLogicType::NonMotorLogic &&
                curve.geometry.points.size() >= 2;
     }));
 }
@@ -705,7 +1596,7 @@ TEST_CASE("nonmotor layout validates fence obstacle and RoadEdge after separatio
     obstacle.geometry.outer={isg::Vec3d(6,2),isg::Vec3d(12,2),isg::Vec3d(12,3),isg::Vec3d(6,3)};
     input.obstacles.push_back(obstacle);
     auto curves=isg::NonMotorConnectivityGenerator().generate(input,{},backbone);
-    for (const auto& c:curves) CHECK(c.status==isg::CurveStatus::OK);
+    for (const auto& c:curves) { INFO(c.violation.reason); CHECK(c.status==isg::CurveStatus::OK); }
     CHECK(sharedLength(effectiveBody(curves[0]),effectiveBody(curves[1]))<1e-6);
 
     // 固定端点被横穿的RoadEdge与不可避让障碍包围时必须报告，不能以偏移完成冒充成功。
@@ -730,7 +1621,7 @@ TEST_CASE("nonmotor layout allows shared lane endpoints without cluster intersec
     const auto curves=isg::NonMotorConnectivityGenerator().generate(input,{},backbone);
     CHECK(sharedLength(effectiveBody(curves[0]),effectiveBody(curves[1]))<1e-6);
     for (const auto& c:curves) {
-        CHECK(c.status==isg::CurveStatus::OK);
+        INFO(c.violation.reason); CHECK(c.status==isg::CurveStatus::OK);
         CHECK(c.violation.reason.find("same-cluster")==std::string::npos);
     }
 }
@@ -1102,7 +1993,7 @@ TEST_CASE("nonmotor branch anchors preserve a multi-point road gap ring") {
     input.lanes.push_back(makeLane("entry", {30, 4}, {26, 4}));
     input.lanes.push_back(makeLane("exit", {10, 21}, {10, 30}));
     isg::Connectivity c; c.id = "multi-gap"; c.entry_lane_id = "entry"; c.exit_lane_id = "exit";
-    c.lane_type = isg::MotorLaneType::NonMotorLane; input.connectivities.push_back(c);
+    c.motor_lane = isg::MotorLaneType::NonMotorLane; input.connectivities.push_back(c);
     for (auto turn : {isg::ConnTurnType::TurnLeft, isg::ConnTurnType::UTurnLeft}) {
         input.connectivities.front().turn_type = turn;
         isg::NonmotorConifg config; config.corner_radius = 0; config.overlap_offset = 0;
@@ -1122,7 +2013,7 @@ TEST_CASE("nonmotor branch anchors preserve a multi-point road gap ring") {
 TEST_CASE("216784982 selected nonmotor attachments have bounded local turns") {
     const auto input = isg::IntersectionIO::loadFromFile(
         std::string(PROJECT_ROOT_DIR) + "/datas/216784982_110004764.json");
-    const auto nonmotor = isg::ConnectivityMotorLogicFilter(input, false);
+    const auto nonmotor = declaredNonmotorInput(input);
     isg::NonMotorBackboneExtractor extractor(std::string(PROJECT_ROOT_DIR) + "/cmake-build-debug");
     auto backbone = extractor.run(input);
     const auto curves = isg::NonMotorConnectivityGenerator().generate(nonmotor, {}, backbone);
@@ -1195,7 +2086,7 @@ TEST_CASE("216798546 110003449 attachments merge adjacent turns without a needle
 TEST_CASE("216784982 short same-segment nonmotor attachments share one backbone point") {
     const auto input = isg::IntersectionIO::loadFromFile(
         std::string(PROJECT_ROOT_DIR) + "/datas/216784982_110004764.json");
-    const auto nonmotor = isg::ConnectivityMotorLogicFilter(input, false);
+    const auto nonmotor = declaredNonmotorInput(input);
     isg::NonMotorBackboneExtractor extractor(std::string(PROJECT_ROOT_DIR) + "/cmake-build-debug");
     auto backbone = extractor.run(input);
     isg::NonmotorConifg config;
@@ -1256,7 +2147,7 @@ TEST_CASE("nonmotor sharp corner repair preserves all geometry outside local win
 TEST_CASE("216784982 conn59 follows the offset backbone through its middle sections") {
     const auto input = isg::IntersectionIO::loadFromFile(
         std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
-    const auto nonmotor = isg::ConnectivityMotorLogicFilter(input, false);
+    const auto nonmotor = declaredNonmotorInput(input);
     isg::NonMotorBackboneExtractor extractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug");
     auto backbone = extractor.run(input);
     const auto started = std::chrono::steady_clock::now();
@@ -1356,7 +2247,7 @@ TEST_CASE("nonmotor tracks fit a narrow owned surface without clamping onto the 
 TEST_CASE("216784982 nonmotor tracks remain inside source crosswalk 110003312") {
     const auto input = isg::IntersectionIO::loadFromFile(
         std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
-    const auto nm = isg::ConnectivityMotorLogicFilter(input,false);
+    const auto nm = declaredNonmotorInput(input);
     isg::NonMotorBackboneExtractor extractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug");
     auto backbone = extractor.run(input);
     CHECK(std::any_of(backbone.edges.begin(),backbone.edges.end(),[](const auto& edge) {
@@ -1447,11 +2338,213 @@ double nonmotorBoundaryMinimum(const isg::LineString2d& line, const std::vector<
 }
 }
 
+// 当前真实分流的八条共同轨位分配（含22/106），联合核验边界/fence/障碍、端点/G1/点距、骨干重叠及固定形态。
+TEST_CASE("216784982 routed nonmotor subset satisfies final constraints", "[routing][right-special]") {
+    const auto input=isg::IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
+    const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
+    auto backbone=isg::NonMotorBackboneExtractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug").run(input);
+    const auto start=std::chrono::steady_clock::now();
+    const auto curves=isg::NonMotorConnectivityGenerator().generate(nonmotor,{},backbone);
+    const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    std::cout<<"routed nonmotor subset generation: "<<elapsed<<" ms\n";
+    CHECK(elapsed<15000); REQUIRE(curves.size()==8);
+    for(const auto& c:curves) {
+        INFO("connection="<<c.id<<" reason="<<c.violation.reason);
+        CHECK(c.motor_logic==isg::MotorLogicType::NonMotorLogic);
+        REQUIRE(c.status==isg::CurveStatus::OK);
+        REQUIRE(c.geometry.points.size()>3);
+        CHECK(c.geometry.points.front()==input.findLane(c.entry_lane_id)->geometry.points.back());
+        CHECK(c.geometry.points.back()==input.findLane(c.exit_lane_id)->geometry.points.front());
+        CHECK(crossedNonmotorBoundaries(c.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(c.geometry,input.boundaries)>1);
+        const auto entry=input.entryPtDir(c.entry_lane_id),exit=input.exitPtDir(c.exit_lane_id);
+        CHECK((c.geometry.points[1].xy()-c.geometry.points.front().xy()).normalized().dot(entry.second.normalized())>std::cos(5*isg::DEG2RAD));
+        CHECK((c.geometry.points.back().xy()-c.geometry.points[c.geometry.points.size()-2].xy()).normalized().dot(exit.second.normalized())>std::cos(5*isg::DEG2RAD));
+        // 逐段核验完整fence区间和显式障碍，避免只查采样点而跨过凹口或洞。
+        for(size_t i=1;i<c.geometry.points.size();++i) {
+            const auto a=c.geometry.points[i-1].xy(), b=c.geometry.points[i].xy();
+            const auto delta=(b-a).eval();
+            CHECK(delta.norm()>0.2);
+            const auto intervals=isg::nonmotor_detail::sourceSurfaceIntervals(a,delta.normalized(),input.area.geometry);
+            CHECK(std::any_of(intervals.begin(),intervals.end(),[&](const std::pair<double,double>& interval) {
+                return interval.first<=1e-7 && interval.second>=delta.norm()-1e-7;
+            }));
+            for(const auto& obstacle:input.obstacles) {
+                CHECK_FALSE(isg::nonmotor_detail::insideSourceSurface(b,obstacle.geometry));
+                const auto check_ring=[&](const std::vector<isg::Vec3d>& ring) {
+                    for(size_t j=0;j<ring.size();++j)
+                        CHECK_FALSE(isg::segmentsIntersect(a,b,ring[j].xy(),ring[(j+1)%ring.size()].xy(),nullptr));
+                };
+                check_ring(obstacle.geometry.outer);
+                for(const auto& hole:obstacle.geometry.holes) check_ring(hole);
+            }
+        }
+        bool self_intersects=false;
+        for(size_t i=1;i<c.geometry.points.size();++i) for(size_t j=i+2;j<c.geometry.points.size();++j)
+            if(isg::segmentsIntersect(c.geometry.points[i-1].xy(),c.geometry.points[i].xy(),
+                c.geometry.points[j-1].xy(),c.geometry.points[j].xy(),nullptr)) self_intersects=true;
+        CHECK_FALSE(self_intersects);
+        for(const auto& other:curves) if(other.id!=c.id)
+            CHECK(sharedLength(effectiveBody(c),effectiveBody(other))<1e-6);
+        if(c.id=="22" || c.id=="106") {
+            // 真实新准入右转也必须保留固定形态，并在机动车占用相同路径时显式报冲突。
+            auto fixed=nonmotor;
+            fixed.connectivities.erase(std::remove_if(fixed.connectivities.begin(),fixed.connectivities.end(),
+                [&](const isg::Connectivity& conn) {return conn.id!=c.id;}),fixed.connectivities.end());
+            REQUIRE(fixed.connectivities.size()==1);
+            fixed.connectivities.front().fixed_shape=true; fixed.connectivities.front().geometry=c.geometry;
+            const auto kept=isg::NonMotorConnectivityGenerator().generate(fixed,{},backbone);
+            REQUIRE(kept.size()==1); CHECK(kept.front().status==isg::CurveStatus::OK);
+            CHECK(kept.front().geometry.points==c.geometry.points);
+            isg::ConnectivityCurve occupied; occupied.id="occupied"; occupied.geometry=c.geometry;
+            const auto blocked=isg::NonMotorConnectivityGenerator().generate(fixed,{occupied},backbone);
+            REQUIRE(blocked.size()==1); CHECK(blocked.front().status!=isg::CurveStatus::OK);
+            CHECK(blocked.front().geometry.points==c.geometry.points);
+        }
+    }
+}
+
+// 真实6/31参与全部11条路径的共同轨位分配，核验最终输出而非只检查过滤结果。
+TEST_CASE("216863072 yield-right straight attachments 6 and 31 satisfy final constraints", "[routing][straight-yield]") {
+    const auto input=isg::IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216863072_100002096.json");
+    const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
+    auto backbone=isg::NonMotorBackboneExtractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug").run(input);
+    const auto start=std::chrono::steady_clock::now();
+    const auto curves=isg::NonMotorConnectivityGenerator().generate(nonmotor,{},backbone);
+    const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    std::cout<<"straight yield-right generation: "<<elapsed<<" ms\n";
+    CHECK(elapsed<15000); REQUIRE(curves.size()==11);
+    for(const auto* id:{"6","31"}) {
+        const auto found=std::find_if(curves.begin(),curves.end(),[&](const isg::ConnectivityCurve& c) {return c.id==id;});
+        REQUIRE(found!=curves.end()); const auto& c=*found; INFO("connection="<<id<<" reason="<<c.violation.reason);
+        REQUIRE(c.status==isg::CurveStatus::OK);
+        CHECK(c.motor_lane==isg::MotorLaneType::NonMotorLane);
+        CHECK(c.motor_logic==isg::MotorLogicType::NonMotorLogic);
+        REQUIRE(c.geometry.points.size()>3);
+        CHECK(c.geometry.points.front()==input.findLane(c.entry_lane_id)->geometry.points.back());
+        CHECK(c.geometry.points.back()==input.findLane(c.exit_lane_id)->geometry.points.front());
+        CHECK(crossedNonmotorBoundaries(c.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(c.geometry,input.boundaries)>1);
+        const auto entry=input.entryPtDir(c.entry_lane_id),exit=input.exitPtDir(c.exit_lane_id);
+        CHECK((c.geometry.points[1].xy()-c.geometry.points.front().xy()).normalized().dot(entry.second.normalized())>std::cos(5*isg::DEG2RAD));
+        CHECK((c.geometry.points.back().xy()-c.geometry.points[c.geometry.points.size()-2].xy()).normalized().dot(exit.second.normalized())>std::cos(5*isg::DEG2RAD));
+        for(size_t i=1;i<c.geometry.points.size();++i)
+            CHECK((c.geometry.points[i].xy()-c.geometry.points[i-1].xy()).norm()>0.2);
+        for(const auto& other:curves) if(other.id!=c.id)
+            CHECK(sharedLength(effectiveBody(c),effectiveBody(other))<1e-6);
+    }
+}
+
+// 任一端提右的非机动直行进入生成器后，仍须验收空间、切向、固定形态和机动车占用。
+TEST_CASE("routed straight yield-right preserves generation constraints", "[routing][straight-yield]") {
+    for(bool entry_yield:{true,false}) {
+        auto input=rightTurnRoutingInput(0,0);
+        input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+        input.lanes[0].geometry.points={{-6,4,1},{-1,4,2}};
+        input.lanes[1].geometry.points={{21,4,3},{26,4,4}};
+        input.lanes[entry_yield ? 0 : 1].attrs["CON_NUM"]="1";
+        input.lanes[entry_yield ? 1 : 0].motor_lane=isg::MotorLaneType::MotorLane;
+        input.area.geometry.outer={{-10,-10},{30,-10},{30,25},{-10,25}};
+        isg::Boundary boundary; boundary.type=isg::Boundary::Type::RoadEdge;
+        boundary.geometry.points={{-8,-8},{-8,22}}; input.boundaries.push_back(boundary);
+        isg::Obstacle obstacle; obstacle.geometry.outer={{22,22},{24,22},{24,24},{22,24}};
+        input.obstacles.push_back(obstacle);
+        const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
+        REQUIRE(nonmotor.connectivities.size()==1);
+        auto backbone=layoutRing();
+        isg::ConnectivityCurve motor; motor.id="reserved"; motor.geometry.points={{0,23},{20,23}};
+        const auto curves=isg::NonMotorConnectivityGenerator().generate(nonmotor,{motor},backbone);
+        REQUIRE(curves.size()==1); const auto& c=curves.front(); INFO(c.violation.reason);
+        REQUIRE(c.status==isg::CurveStatus::OK);
+        CHECK(c.motor_logic==isg::MotorLogicType::NonMotorLogic);
+        REQUIRE(c.geometry.points.size()>3);
+        CHECK(c.geometry.points.front()==input.lanes[0].geometry.points.back());
+        CHECK(c.geometry.points.back()==input.lanes[1].geometry.points.front());
+        CHECK(crossedNonmotorBoundaries(c.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(c.geometry,input.boundaries)>1);
+        for(size_t i=1;i<c.geometry.points.size();++i)
+            CHECK((c.geometry.points[i].xy()-c.geometry.points[i-1].xy()).norm()>0.2);
+        CHECK((c.geometry.points[1].xy()-c.geometry.points.front().xy()).normalized().dot(isg::Vec2d(1,0))>std::cos(5*isg::DEG2RAD));
+        CHECK((c.geometry.points.back().xy()-c.geometry.points[c.geometry.points.size()-2].xy()).normalized().dot(isg::Vec2d(1,0))>std::cos(5*isg::DEG2RAD));
+        auto fixed=nonmotor; fixed.connectivities[0].fixed_shape=true; fixed.connectivities[0].geometry=c.geometry;
+        const auto preserved=isg::NonMotorConnectivityGenerator().generate(fixed,{motor},backbone);
+        REQUIRE(preserved.size()==1);
+        CHECK(preserved[0].status==isg::CurveStatus::OK);
+        CHECK(preserved[0].geometry.points==c.geometry.points);
+        // 新准入的机动→非机动直行仍须保持机动车净距；优先分流不能豁免几何验收。
+        // 另一方向沿用现有不施加此额外净距的规则，两者均保留固定输入形态。
+        const auto origin=c.geometry.points.front();
+        motor.geometry.points={origin+isg::Vec3d(0,0.4,0),origin+isg::Vec3d(0,0.6,0)};
+        const auto nearby=isg::NonMotorConnectivityGenerator().generate(fixed,{motor},backbone);
+        REQUIRE(nearby.size()==1);
+        CHECK(nearby[0].geometry.points==c.geometry.points);
+        if(!entry_yield) {
+            CHECK(nearby[0].status==isg::CurveStatus::Degraded);
+            CHECK(nearby[0].violation.reason.find("motor clearance conflict: reserved")!=std::string::npos);
+        } else CHECK(nearby[0].status==isg::CurveStatus::OK);
+        motor.geometry=c.geometry;
+        const auto occupied=isg::NonMotorConnectivityGenerator().generate(fixed,{motor},backbone);
+        REQUIRE(occupied.size()==1);
+        CHECK(occupied[0].status==isg::CurveStatus::Infeasible);
+        CHECK(occupied[0].violation.reason.find("motor overlap conflict")!=std::string::npos);
+        CHECK(occupied[0].geometry.points==c.geometry.points);
+    }
+}
+
+// 有效周边右侧组准入的右转，继续联合验收空间、切向、固定形态和机动车占用。
+TEST_CASE("routed special right turn preserves generation constraints", "[routing][right-special]") {
+    for(int mode=0;mode<3;++mode) {
+    INFO("routing mode="<<mode);
+    auto input=rightTurnRoutingInput(mode==0 ? 2 : 1,0);
+    if(mode!=1) input.lanes[0].attrs["CON_NUM"]="1";
+    if(mode!=0) input.lanes[1].attrs["CON_NUM"]="2";
+    input.lanes[0].geometry.points={{-6,4,1},{-1,4,2}};
+    input.lanes[1].geometry.points={{4,-1,3},{4,-6,4}};
+    for(size_t i=2;i<input.lanes.size();++i)
+        input.lanes[i].geometry.points={{-10,-5},{-10,-4}};
+    input.area.geometry.outer={{-10,-10},{25,-10},{25,25},{-10,25}};
+    isg::Boundary boundary; boundary.type=isg::Boundary::Type::RoadEdge;
+    boundary.geometry.points={{-8,-8},{-8,22}}; input.boundaries.push_back(boundary);
+    isg::Obstacle obstacle; obstacle.geometry.outer={{22,22},{24,22},{24,24},{22,24}};
+    input.obstacles.push_back(obstacle);
+    const auto nm=isg::ConnectivityMotorLogicFilter(input,false);
+    REQUIRE(nm.connectivities.size()==1);
+    REQUIRE(isg::rightSideGroupTraversal(input.connectivities[0],input).valid);
+    CHECK(isg::countRightSideGroups(input.connectivities[0],isg::GroupRole::Entry,input)==(mode==0 ? 2 : 1));
+    auto backbone=layoutRing();
+    isg::ConnectivityCurve motor; motor.geometry.points={{0,23},{20,23}};
+    const auto start=std::chrono::steady_clock::now();
+    const auto curves=isg::NonMotorConnectivityGenerator().generate(nm,{motor},backbone);
+    CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<15);
+    REQUIRE(curves.size()==1); const auto& c=curves.front(); INFO(c.violation.reason);
+    CHECK(c.motor_logic==isg::MotorLogicType::NonMotorLogic);
+    INFO(c.violation.reason); CHECK(c.status==isg::CurveStatus::OK);
+    REQUIRE(c.geometry.points.size()>3);
+    CHECK(c.geometry.points.front()==input.lanes[0].geometry.points.back());
+    CHECK(c.geometry.points.back()==input.lanes[1].geometry.points.front());
+    CHECK(crossedNonmotorBoundaries(c.geometry,input.boundaries).empty());
+    CHECK(nonmotorBoundaryMinimum(c.geometry,input.boundaries)>1.0);
+    CHECK((c.geometry.points[1].xy()-c.geometry.points.front().xy()).normalized().dot(isg::Vec2d(1,0))>std::cos(5*isg::DEG2RAD));
+    CHECK((c.geometry.points.back().xy()-c.geometry.points[c.geometry.points.size()-2].xy()).normalized().dot(isg::Vec2d(0,-1))>std::cos(5*isg::DEG2RAD));
+    auto fixed=nm; fixed.connectivities[0].fixed_shape=true; fixed.connectivities[0].geometry=c.geometry;
+    const auto unchanged=isg::NonMotorConnectivityGenerator().generate(fixed,{motor},backbone);
+    REQUIRE(unchanged.size()==1);
+    CHECK(unchanged[0].status==isg::CurveStatus::OK);
+    CHECK(unchanged[0].geometry.points==c.geometry.points);
+    // 相同固定几何被机动车占用时必须报告冲突，不能因新右转分流而跳过审计。
+    motor.geometry=c.geometry;
+    const auto occupied=isg::NonMotorConnectivityGenerator().generate(fixed,{motor},backbone);
+    REQUIRE(occupied.size()==1);
+    CHECK(occupied[0].status!=isg::CurveStatus::OK);
+    CHECK(occupied[0].geometry.points==c.geometry.points);
+    }
+}
+
 // 原数据目标边缘全部为Other，不能只以RoadEdge枚举过滤；所有13条曲线均独立验收全部边缘。
 TEST_CASE("216784982 nonmotor attachments never cross any boundary type") {
     const auto input = isg::IntersectionIO::loadFromFile(
         std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
-    const auto nm = isg::ConnectivityMotorLogicFilter(input,false);
+    const auto nm = declaredNonmotorInput(input);
     auto backbone = isg::NonMotorBackboneExtractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug").run(input);
     const auto start = std::chrono::steady_clock::now();
     const auto curves = isg::NonMotorConnectivityGenerator().generate(nm,{},backbone);
@@ -1477,6 +2570,54 @@ TEST_CASE("216784982 nonmotor attachments never cross any boundary type") {
         const auto edge = std::find_if(input.boundaries.begin(),input.boundaries.end(),[&](const auto& value) {return value.id == id;});
         REQUIRE(edge != input.boundaries.end()); CHECK(edge->type == isg::Boundary::Type::Other);
     }
+}
+
+TEST_CASE("216784982 final nonmotor spacing exceeds twenty centimetres", "[thinning]") {
+    const auto input=isg::IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
+    const auto nm=declaredNonmotorInput(input);
+    auto backbone=isg::NonMotorBackboneExtractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug").run(input);
+    isg::NonmotorConifg dense_config; dense_config.point_min_spacing=0;
+    const auto dense=isg::NonMotorConnectivityGenerator(dense_config).generate(nm,{},backbone);
+    const auto start=std::chrono::steady_clock::now();
+    const auto sparse=isg::NonMotorConnectivityGenerator().generate(nm,{},backbone);
+    const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    std::cout<<"point thinning generation: "<<elapsed<<" ms\n"; CHECK(elapsed<15000);
+    REQUIRE(sparse.size()==13); REQUIRE(dense.size()==sparse.size());
+    size_t old_count=0,new_count=0;
+    double minimum_spacing=1e100,maximum_error=0;
+    for(size_t k=0;k<sparse.size();++k) {
+        const auto& curve=sparse[k]; INFO("connection="<<curve.id<<" reason="<<curve.violation.reason);
+        CHECK(curve.status==isg::CurveStatus::OK);
+        CHECK(curve.geometry.points.front()==dense[k].geometry.points.front());
+        CHECK(curve.geometry.points.back()==dense[k].geometry.points.back());
+        for(size_t i=1;i<curve.geometry.points.size();++i) {
+            const double spacing=(curve.geometry.points[i].xy()-curve.geometry.points[i-1].xy()).norm();
+            minimum_spacing=std::min(minimum_spacing,spacing); CHECK(spacing>0.2);
+        }
+        // 用独立的点到最终折线距离检查形态误差，不依赖抽稀器的内部评分。
+        double error=0;
+        for(const auto& point:dense[k].geometry.points) {
+            double nearest=1e100;
+            for(size_t i=1;i<curve.geometry.points.size();++i)
+                nearest=std::min(nearest,isg::pointToSegment(point.xy(),curve.geometry.points[i-1],curve.geometry.points[i]).first);
+            error=std::max(error,nearest);
+        }
+        CHECK(error<=isg::NonmotorConifg().point_simplification_error+1e-6);
+        maximum_error=std::max(maximum_error,error);
+        CHECK(crossedNonmotorBoundaries(curve.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(curve.geometry,input.boundaries)>1.0);
+        old_count+=dense[k].geometry.points.size(); new_count+=curve.geometry.points.size();
+        std::cout<<"point thinning "<<curve.id<<" "<<dense[k].geometry.points.size()<<" -> "<<curve.geometry.points.size()<<"\n";
+    }
+    CHECK(new_count<old_count);
+    std::cout<<"point thinning total "<<old_count<<" -> "<<new_count
+        <<" minimum spacing="<<minimum_spacing<<" m maximum error="<<maximum_error<<" m\n";
+    // fixed_shape属于输入约束，不能为了点距重写；生成的短路径则明确返回无解。
+    isg::IntersectionInput fixed; addBottomConnection(fixed,"fixed-spacing",4,16);
+    fixed.connectivities[0].fixed_shape=true; fixed.connectivities[0].geometry.points={{4,-1,2},{4.1,-1,2},{16,-1,1}};
+    auto ring=layoutRing();
+    const auto kept=isg::NonMotorConnectivityGenerator().generate(fixed,{},ring);
+    REQUIRE(kept.size()==1); CHECK(kept[0].geometry.points==fixed.connectivities[0].geometry.points);
 }
 
 // 进入、退出和骨干中部同时受阻；绕行保留来源面、XYZ端点及进出切向，不允许跨洞抄近路。
@@ -1574,4 +2715,323 @@ TEST_CASE("nonmotor boundary avoidance clearance is configurable and detects nea
     CHECK(curves[0].status==isg::CurveStatus::Infeasible);
     CHECK(curves[0].geometry.points.front()==input.lanes[0].geometry.points.back());
     CHECK(curves[0].violation.reason.find("Boundary avoidance clearance")!=std::string::npos);
+}
+
+// 真实无人行横道路口必须先补组骨干，再沿原非机动流程生成6/11，不能回退成空骨干直连。
+TEST_CASE("216919972 110001174 no-crosswalk U-turns use the synthesized group backbone",
+          "[no-crosswalk][routing][110001174]") {
+    using namespace isg;
+    const auto input = IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+
+        "/datas/216919972_110001174.json");
+    REQUIRE(input.crosswalks.empty());
+    auto nonmotor = ConnectivityMotorLogicFilter(input,false);
+    // D2候选19先预检；直行来源截短组骨干后若射线未命中就回退，不能直接送入布局。
+    std::set<std::string> admitted_ids;
+    for (const auto& c:nonmotor.connectivities) admitted_ids.insert(c.id);
+    CHECK((admitted_ids==std::set<std::string>{"6","8","11","19"}));
+    auto backbone = NonMotorBackboneExtractor("./cmake-build-fast").run(input);
+    const auto route_failures=findNonMotorBackboneRouteFailures(nonmotor,backbone);
+    REQUIRE(route_failures.size()==1); CHECK(route_failures.front().connectivity_id=="19");
+    nonmotor.connectivities.erase(std::remove_if(nonmotor.connectivities.begin(),nonmotor.connectivities.end(),
+        [&](const Connectivity& c){return c.id==route_failures.front().connectivity_id;}),nonmotor.connectivities.end());
+    const auto started = std::chrono::steady_clock::now();
+    const auto curves = NonMotorConnectivityGenerator().generate(nonmotor,{},backbone);
+    const double elapsed_ms = std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-started).count();
+    INFO("nonmotor ms=" << elapsed_ms);
+    CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count() < 15);
+    REQUIRE(curves.size() == nonmotor.connectivities.size());
+    // 道路骨干替换补环直线后，除重点掉头外，其余非机动挂接也必须保持完整边界验收。
+    for (const auto& curve : curves) {
+        INFO("nonmotor="<<curve.id<<" reason="<<curve.violation.reason);
+        CHECK(curve.status == CurveStatus::OK);
+        CHECK(crossedNonmotorBoundaries(curve.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(curve.geometry,input.boundaries) > 1.0);
+    }
+    for (const std::string id : {"6","11"}) {
+        const auto found = std::find_if(curves.begin(),curves.end(),[&](const ConnectivityCurve& c) {return c.id == id;});
+        REQUIRE(found != curves.end());
+        const auto& curve = *found;
+        INFO("curve=" << id << " reason=" << curve.violation.reason);
+        CHECK(curve.motor_logic == MotorLogicType::NonMotorLogic);
+        CHECK(curve.status == CurveStatus::OK);
+        REQUIRE(curve.geometry.points.size() > 3);
+        CHECK(curve.geometry.points.front() == input.findLane(curve.entry_lane_id)->geometry.points.back());
+        CHECK(curve.geometry.points.back() == input.findLane(curve.exit_lane_id)->geometry.points.front());
+        CHECK(crossedNonmotorBoundaries(curve.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(curve.geometry,input.boundaries) > 1.0);
+        const auto entry = input.entryPtDir(curve.entry_lane_id), exit = input.exitPtDir(curve.exit_lane_id);
+        CHECK((curve.geometry.points[1].xy()-curve.geometry.points.front().xy()).normalized().dot(entry.second.normalized()) > std::cos(5*DEG2RAD));
+        CHECK((curve.geometry.points.back().xy()-curve.geometry.points[curve.geometry.points.size()-2].xy()).normalized().dot(exit.second.normalized()) > std::cos(5*DEG2RAD));
+        for (size_t i=1;i<curve.geometry.points.size();++i) {
+            CHECK((curve.geometry.points[i].xy()-curve.geometry.points[i-1].xy()).norm() > 0.2);
+            for (size_t j=i+2;j<curve.geometry.points.size();++j)
+                CHECK_FALSE(segmentsIntersect(curve.geometry.points[i-1].xy(),curve.geometry.points[i].xy(),
+                    curve.geometry.points[j-1].xy(),curve.geometry.points[j].xy(),nullptr));
+            for (const auto& obstacle : input.obstacles) {
+                CHECK_FALSE(nonmotor_detail::insideSourceSurface(curve.geometry.points[i].xy(),obstacle.geometry));
+                const auto check_ring = [&](const std::vector<Vec3d>& ring) {
+                    for (size_t k=0;k<ring.size();++k)
+                        CHECK_FALSE(segmentsIntersect(curve.geometry.points[i-1].xy(),curve.geometry.points[i].xy(),
+                            ring[k].xy(),ring[(k+1)%ring.size()].xy(),nullptr));
+                };
+                check_ring(obstacle.geometry.outer);
+                for (const auto& hole : obstacle.geometry.holes) check_ring(hole);
+            }
+            const Vec2d delta = curve.geometry.points[i].xy()-curve.geometry.points[i-1].xy();
+            const auto intervals = nonmotor_detail::sourceSurfaceIntervals(
+                curve.geometry.points[i-1].xy(),delta.normalized(),input.area.geometry);
+            CHECK(std::any_of(intervals.begin(),intervals.end(),[&](const std::pair<double,double>& interval) {
+                return interval.first <= 1e-7 && interval.second >= delta.norm()-1e-7;
+            }));
+        }
+        for (const auto& other : curves) if (other.id != id)
+            CHECK(sharedLength(effectiveBody(curve),effectiveBody(other)) < 1e-6);
+        auto fixed = nonmotor;
+        fixed.connectivities.erase(std::remove_if(fixed.connectivities.begin(),fixed.connectivities.end(),
+            [&](const Connectivity& c) {return c.id != id;}),fixed.connectivities.end());
+        REQUIRE(fixed.connectivities.size() == 1);
+        fixed.connectivities.front().fixed_shape = true;
+        fixed.connectivities.front().geometry = curve.geometry;
+        const auto kept = NonMotorConnectivityGenerator().generate(fixed,{},backbone);
+        REQUIRE(kept.size() == 1);
+        CHECK(kept.front().status == CurveStatus::OK);
+        CHECK(kept.front().geometry.points == curve.geometry.points);
+        ConnectivityCurve occupied; occupied.id = "occupied"; occupied.geometry = curve.geometry;
+        const auto blocked = NonMotorConnectivityGenerator().generate(fixed,{occupied},backbone);
+        REQUIRE(blocked.size() == 1);
+        CHECK(blocked.front().status == CurveStatus::Infeasible);
+        CHECK(blocked.front().geometry.points == curve.geometry.points);
+    }
+    IntersectionShapeGenerator generator;
+    IntersectionOutput output;
+    const auto full_started = std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(input,output,"./cmake-build-fast/no-crosswalk-110001174/regression/"));
+    const double full_ms = std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-full_started).count();
+    std::cout << "110001174 full=" << full_ms << "ms nonmotor=" << output.perf.nonmotor_ms << "ms\n";
+    CHECK(full_ms < 15000);
+    // 直行取代外围道路后仍执行严格准入；19的退出反向射线未命中有效骨干，唯一回退机动。
+    CHECK(output.perf.nonmotor_count == 3);
+    CHECK(output.perf.motor_count == 19);
+    CHECK(output.connectivity_curves.size() == input.connectivities.size());
+    std::set<std::string> output_ids;
+    for (const auto& curve:output.connectivity_curves) CHECK(output_ids.insert(curve.id).second);
+    for (const std::string id:{"3","19"}) {
+        const auto found=std::find_if(output.connectivity_curves.begin(),output.connectivity_curves.end(),
+            [&](const ConnectivityCurve& c){return c.id==id;});
+        REQUIRE(found!=output.connectivity_curves.end());
+        CHECK(found->motor_logic==MotorLogicType::MotorLogic);
+        CHECK(found->motor_lane==MotorLaneType::NonMotorLane);
+        CHECK(found->status==CurveStatus::OK);
+    }
+    const auto final_backbone=NonMotorBackboneExtractor("./cmake-build-fast").run(input,output.connectivity_curves);
+    REQUIRE(std::any_of(final_backbone.edges.begin(),final_backbone.edges.end(),[](const NonMotorBackboneEdge& e) {
+        return e.id=="gap_straight_3";
+    }));
+    REQUIRE(final_backbone.straight_gap_sources.size()==1);
+    const auto final_source=std::find_if(output.connectivity_curves.begin(),output.connectivity_curves.end(),
+        [](const ConnectivityCurve& c){return c.id=="3";});
+    REQUIRE(final_source!=output.connectivity_curves.end());
+    CHECK(final_backbone.straight_gap_sources[0].geometry.points==final_source->geometry.points);
+    for (const auto& c:output.connectivity_curves) if (c.motor_logic==MotorLogicType::NonMotorLogic)
+        CHECK(sharedLength(c.geometry,final_source->geometry)<1e-6);
+    CHECK(findNonMotorBackboneRouteFailures(ConnectivityMotorLogicFilter(input,false),final_backbone).size()==1);
+    CHECK(std::count_if(generator.lastReport().warnings.begin(),generator.lastReport().warnings.end(),
+        [](const std::string& warning){return warning.find("Connectivity 19 reassigned to motor logic:")==0;})==1);
+    for (const auto& curve : output.connectivity_curves)
+        if (curve.motor_logic == MotorLogicType::NonMotorLogic) {
+            INFO("full nonmotor="<<curve.id<<" reason="<<curve.violation.reason);
+            CHECK(curve.status == CurveStatus::OK);
+        }
+    for (const std::string id : {"6","11"}) {
+        const auto found = std::find_if(output.connectivity_curves.begin(),output.connectivity_curves.end(),
+            [&](const ConnectivityCurve& c) {return c.id == id;});
+        REQUIRE(found != output.connectivity_curves.end());
+        CHECK(found->motor_logic == MotorLogicType::NonMotorLogic);
+        CHECK(found->status == CurveStatus::OK);
+    }
+    CHECK(input.crosswalks.empty());
+}
+
+// 混合端部左转5/16与20/28共同预检；道路转折、固定形态及最终机非关系均须继续验收。
+TEST_CASE("110001175 anchored road gaps preserve final nonmotor constraints",
+          "[road_gap][110001175][routing][left-preflight]") {
+    using namespace isg;
+    const auto input=IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+
+        "/datas/216919972_110001175.json");
+    const auto nm=ConnectivityMotorLogicFilter(input,false);
+    REQUIRE(nm.connectivities.size()==6);
+    std::set<std::string> ids;
+    for (const auto& c:nm.connectivities) ids.insert(c.id);
+    CHECK((ids==std::set<std::string>{"5","16","20","23","28","36"}));
+    auto bb=NonMotorBackboneExtractor("./cmake-build-fast").run(input);
+    REQUIRE(findNonMotorBackboneRouteFailures(nm,bb).empty());
+    const auto curves=NonMotorConnectivityGenerator().generate(nm,{},bb);
+    REQUIRE(curves.size()==nm.connectivities.size());
+    for (const auto& c:curves) {
+        INFO("connection="<<c.id<<" reason="<<c.violation.reason);
+        CHECK(c.status==CurveStatus::OK);
+        REQUIRE(c.geometry.points.size()>3);
+        CHECK(c.geometry.points.front()==input.findLane(c.entry_lane_id)->geometry.points.back());
+        CHECK(c.geometry.points.back()==input.findLane(c.exit_lane_id)->geometry.points.front());
+        CHECK(crossedNonmotorBoundaries(c.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(c.geometry,input.boundaries)>1.0);
+        const auto entry=input.entryPtDir(c.entry_lane_id),exit=input.exitPtDir(c.exit_lane_id);
+        CHECK((c.geometry.points[1].xy()-c.geometry.points.front().xy()).normalized().dot(entry.second.normalized())>std::cos(5*DEG2RAD));
+        CHECK((c.geometry.points.back().xy()-c.geometry.points[c.geometry.points.size()-2].xy()).normalized().dot(exit.second.normalized())>std::cos(5*DEG2RAD));
+        for (size_t i=1;i<c.geometry.points.size();++i) {
+            const auto& a=c.geometry.points[i-1]; const auto& b=c.geometry.points[i];
+            const Vec2d d=b.xy()-a.xy();
+            CHECK(d.norm()>0.2);
+            const auto intervals=nonmotor_detail::sourceSurfaceIntervals(a.xy(),d.normalized(),input.area.geometry);
+            CHECK(std::any_of(intervals.begin(),intervals.end(),[&](const std::pair<double,double>& interval) {
+                return interval.first<=1e-7 && interval.second>=d.norm()-1e-7;
+            }));
+            for (size_t j=i+2;j<c.geometry.points.size();++j)
+                CHECK_FALSE(segmentsIntersect(a.xy(),b.xy(),c.geometry.points[j-1].xy(),c.geometry.points[j].xy(),nullptr));
+        }
+        for (const auto& other:curves) if (other.id!=c.id)
+            CHECK(sharedLength(effectiveBody(c),effectiveBody(other))<1e-6);
+        auto fixed=nm;
+        fixed.connectivities.erase(std::remove_if(fixed.connectivities.begin(),fixed.connectivities.end(),
+            [&](const Connectivity& v) {return v.id!=c.id;}),fixed.connectivities.end());
+        REQUIRE(fixed.connectivities.size()==1);
+        fixed.connectivities.front().fixed_shape=true; fixed.connectivities.front().geometry=c.geometry;
+        const auto kept=NonMotorConnectivityGenerator().generate(fixed,{},bb);
+        REQUIRE(kept.size()==1); CHECK(kept.front().geometry.points==c.geometry.points);
+        CHECK(kept.front().status==CurveStatus::OK);
+    }
+    IntersectionShapeGenerator generator; IntersectionOutput output;
+    const auto started=std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(input,output,"./cmake-build-fast/road-110001175-regression/"));
+    const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    std::cout<<"110001175 full="<<elapsed<<"ms nonmotor="<<output.perf.nonmotor_ms<<"ms\n";
+    CHECK(elapsed<15000);
+    CHECK(output.connectivity_curves.size()==input.connectivities.size());
+    CHECK(output.perf.nonmotor_count==curves.size());
+    CHECK(output.perf.motor_count==30);
+    for (const auto& c:curves) {
+        const auto final=std::find_if(output.connectivity_curves.begin(),output.connectivity_curves.end(),
+            [&](const ConnectivityCurve& v){return v.id==c.id;});
+        REQUIRE(final!=output.connectivity_curves.end());
+        CHECK(final->motor_logic==MotorLogicType::NonMotorLogic);
+        CHECK(final->status==CurveStatus::OK);
+    }
+
+    // 按最终机动集合和生产方向归一化复验全部物理/形态/同簇约束。
+    // 机非全线1米净距冲突仍须如实标记，不能因骨干预检通过而将整个路口误报为零违约。
+    auto motor_input=InputNormalizer(input);
+    motor_input.connectivities.erase(std::remove_if(motor_input.connectivities.begin(),motor_input.connectivities.end(),
+        [&](const Connectivity& c) {return ids.count(c.id)>0;}),motor_input.connectivities.end());
+    ConnectivityDirectionNormalizer(motor_input,ConnectivityDirectionConfig());
+    ClusterOrderSolver solver;
+    solver.build(motor_input.connectivities,motor_input.lanes,motor_input.lane_groups,motor_input.crosswalks);
+    const auto topology=solver.topology();
+    SDFField sdf;
+    sdf.build(motor_input.area.geometry.bbox(),motor_input.obstacles,0.2,obstacleAvoidanceClearanceForMode(motor_input.mode));
+    SceneContext scene(motor_input); scene.bindSdf(&sdf); scene.bindClusterTopology(&topology);
+    GenerationState state;
+    std::map<std::string,const ConnectivityCurve*> final_by_id;
+    for (const auto& c:output.connectivity_curves) {
+        CHECK(final_by_id.emplace(c.id,&c).second);
+        if (c.motor_logic==MotorLogicType::MotorLogic && c.curve) state.accepted_curves[c.id]=*c.curve;
+    }
+    for (const auto& c:motor_input.connectivities) {
+        const auto& final=*final_by_id.at(c.id);
+        INFO("motor="<<c.id<<" reason="<<final.violation.reason);
+        REQUIRE(final.curve);
+        auto context=CurveGenerationContextBuilder().build(scene,c,
+            ConnectivityDirectionConfig().uturn_alignment_scope,&solver);
+        context.profile.samples=256;
+        context.profile.check_g1=true; context.profile.check_ordinary_shape=true;
+        context.profile.check_uturn_shape=true; context.profile.check_crosswalk=true;
+        context.profile.check_cluster=true; context.profile.allow_structural_cross=true;
+        context.profile.road_edge_clearance=roadEdgeAvoidanceClearanceForMode(motor_input.mode);
+        const auto report=ConstraintEvaluator().evaluate(*final.curve,context,state);
+        for (const auto& result:report.results) {
+            INFO(result.id<<": "<<result.reason);
+            CHECK(result.state!=ConstraintState::Violated);
+        }
+        CHECK(final.status!=CurveStatus::Infeasible);
+        if (final.violation.reason.find("nonmotor clearance conflict")!=std::string::npos)
+            CHECK(final.status==CurveStatus::Degraded);
+        CHECK(final.violation.reason.find("nonmotor overlap conflict")==std::string::npos);
+    }
+}
+
+// 局部缺横道的22须沿190/175组骨干生成，25/43沿真实横道；完整挂接继续执行原空间/形态约束。
+TEST_CASE("110001165 partial crosswalk Uturns preserve complete nonmotor constraints",
+          "[uturn-group][partial-crosswalk][110001165]") {
+    using namespace isg;
+    const auto input=IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216919971_110001165.json");
+    auto nonmotor=ConnectivityMotorLogicFilter(input,false);
+    auto backbone=NonMotorBackboneExtractor("./cmake-build-fast").run(input);
+    const auto failures=findNonMotorBackboneRouteFailures(nonmotor,backbone);
+    nonmotor.connectivities.erase(std::remove_if(nonmotor.connectivities.begin(),nonmotor.connectivities.end(),
+        [&](const Connectivity& c){return std::any_of(failures.begin(),failures.end(),
+            [&](const NonMotorBackboneRouteFailure& f){return f.connectivity_id==c.id;});}),nonmotor.connectivities.end());
+    const auto curves=NonMotorConnectivityGenerator().generate(nonmotor,{},backbone);
+    REQUIRE(curves.size()==3);
+    for (const auto& curve:curves) {
+        INFO("connection="<<curve.id<<" reason="<<curve.violation.reason);
+        CHECK((std::set<std::string>{"22","25","43"}.count(curve.id)==1));
+        CHECK(curve.motor_logic==MotorLogicType::NonMotorLogic);
+        CHECK(curve.status==CurveStatus::OK);
+        REQUIRE(curve.geometry.points.size()>3);
+        CHECK(curve.geometry.points.front()==input.findLane(curve.entry_lane_id)->geometry.points.back());
+        CHECK(curve.geometry.points.back()==input.findLane(curve.exit_lane_id)->geometry.points.front());
+        CHECK(crossedNonmotorBoundaries(curve.geometry,input.boundaries).empty());
+        CHECK(nonmotorBoundaryMinimum(curve.geometry,input.boundaries)>1.0);
+        const auto entry=input.entryPtDir(curve.entry_lane_id),exit=input.exitPtDir(curve.exit_lane_id);
+        CHECK((curve.geometry.points[1].xy()-curve.geometry.points.front().xy()).normalized().dot(entry.second.normalized())>std::cos(5*DEG2RAD));
+        CHECK((curve.geometry.points.back().xy()-curve.geometry.points[curve.geometry.points.size()-2].xy()).normalized().dot(exit.second.normalized())>std::cos(5*DEG2RAD));
+        for (size_t i=1;i<curve.geometry.points.size();++i) {
+            const Vec2d delta=curve.geometry.points[i].xy()-curve.geometry.points[i-1].xy();
+            CHECK(delta.norm()>0.2);
+            for (size_t j=i+2;j<curve.geometry.points.size();++j)
+                CHECK_FALSE(segmentsIntersect(curve.geometry.points[i-1].xy(),curve.geometry.points[i].xy(),
+                    curve.geometry.points[j-1].xy(),curve.geometry.points[j].xy(),nullptr));
+            const auto intervals=nonmotor_detail::sourceSurfaceIntervals(curve.geometry.points[i-1].xy(),delta.normalized(),input.area.geometry);
+            CHECK(std::any_of(intervals.begin(),intervals.end(),[&](const std::pair<double,double>& interval) {
+                return interval.first<=1e-7 && interval.second>=delta.norm()-1e-7;
+            }));
+            for (const auto& obstacle:input.obstacles) {
+                CHECK_FALSE(nonmotor_detail::insideSourceSurface(curve.geometry.points[i].xy(),obstacle.geometry));
+                for (size_t j=0;j<obstacle.geometry.outer.size();++j)
+                    CHECK_FALSE(segmentsIntersect(curve.geometry.points[i-1].xy(),curve.geometry.points[i].xy(),
+                        obstacle.geometry.outer[j].xy(),obstacle.geometry.outer[(j+1)%obstacle.geometry.outer.size()].xy(),nullptr));
+            }
+        }
+        for (const auto& other:curves) if (other.id!=curve.id)
+            CHECK(sharedLength(effectiveBody(curve),effectiveBody(other))<1e-6);
+        auto fixed=nonmotor;
+        fixed.connectivities.erase(std::remove_if(fixed.connectivities.begin(),fixed.connectivities.end(),
+            [&](const Connectivity& c){return c.id!=curve.id;}),fixed.connectivities.end());
+        REQUIRE(fixed.connectivities.size()==1);
+        fixed.connectivities[0].fixed_shape=true;fixed.connectivities[0].geometry=curve.geometry;
+        const auto kept=NonMotorConnectivityGenerator().generate(fixed,{},backbone);
+        REQUIRE(kept.size()==1);CHECK(kept[0].status==CurveStatus::OK);
+        CHECK(kept[0].geometry.points==curve.geometry.points);
+        ConnectivityCurve occupied;occupied.id="occupied";occupied.geometry=curve.geometry;
+        const auto blocked=NonMotorConnectivityGenerator().generate(fixed,{occupied},backbone);
+        REQUIRE(blocked.size()==1);CHECK(blocked[0].status==CurveStatus::Infeasible);
+        CHECK(blocked[0].geometry.points==curve.geometry.points);
+    }
+    IntersectionShapeGenerator generator;IntersectionOutput output;
+    const auto started=std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(input,output,"./cmake-build-fast/local-uturn-regression/"));
+    CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<15);
+    CHECK(output.connectivity_curves.size()==input.connectivities.size());
+    CHECK(output.perf.nonmotor_count==3);
+    std::set<std::string> ids;
+    for (const auto& curve:output.connectivity_curves) {
+        CHECK(ids.insert(curve.id).second);
+        if (curve.motor_logic==MotorLogicType::NonMotorLogic) {
+            CHECK(curve.status==CurveStatus::OK);
+            CHECK(crossedNonmotorBoundaries(curve.geometry,input.boundaries).empty());
+            CHECK(nonmotorBoundaryMinimum(curve.geometry,input.boundaries)>1.0);
+        }
+    }
+    CHECK(input.crosswalks.size()==4);
 }

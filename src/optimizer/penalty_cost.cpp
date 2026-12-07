@@ -1,6 +1,7 @@
 #include "penalty_cost.h"
 #include "constraints/boundary_safety.h"
 #include "constraints/fence_check.h"
+#include "constraints/road_edge_clearance.h"
 #include "curve/curve_utils.h"
 #include "utils.h"
 #include <cmath>
@@ -21,8 +22,6 @@ void PenaltyCostCache::rebuild(
         const bool duplicate_fence_outline = roadEdgeDuplicatesFenceOutline(
             bnd, fence.outer.empty() ? nullptr : &fence);
         std::vector<BoundarySegment> boundary_segments;
-        bool has_pos_center_side = false;
-        bool has_neg_center_side = false;
         for (int i = 0; i + 1 < (int)pts.size(); ++i) {
             Vec2d d = pts[i + 1] - pts[i];
             double len = d.norm();
@@ -31,24 +30,20 @@ void PenaltyCostCache::rebuild(
             BoundarySegment seg;
             seg.a = pts[i];
             seg.b = pts[i + 1];
+            seg.bbox.expand(seg.a);
+            seg.bbox.expand(seg.b);
             seg.len = len;
             seg.center_signed = cross2d(d, center - pts[i]) / len;
             seg.road_edge = (bnd.type == Boundary::Type::RoadEdge);
             seg.center_side_reliable = !duplicate_fence_outline;
-            if (seg.road_edge && seg.center_signed > 1e-6)
-                has_pos_center_side = true;
-            if (seg.road_edge && seg.center_signed < -1e-6)
-                has_neg_center_side = true;
             seg.a_is_boundary_endpoint = (i == 0);
             seg.b_is_boundary_endpoint = (i + 1 == (int)pts.size() - 1);
             boundary_segments.push_back(seg);
         }
-        bool reliable = !(bnd.type == Boundary::Type::RoadEdge &&
-                          has_pos_center_side && has_neg_center_side);
-        for (auto& seg : boundary_segments) {
-            seg.center_side_reliable = seg.center_side_reliable && reliable;
+        // 逐段保留中心侧，避免内凹 RoadEdge 链的正负符号变化关闭整条
+        // 边缘约束；局部拐点仍由线段相交和有限段门禁控制。
+        for (auto& seg : boundary_segments)
             bnd_segs.push_back(seg);
-        }
     }
 
     sib_polys.clear();
@@ -73,14 +68,20 @@ void PenaltyCost::buildCache() {
 static double roadEdgeOutsidePenaltyCached(
         const Vec2d& pt, const std::vector<BoundarySegment>& segments,
         double tol = 0.05, double max_influence_dist = 3.0) {
-    const BoundarySegment* best = nullptr;
-    double best_dist = std::numeric_limits<double>::infinity();
-    double best_signed = 0.0;
+    double max_penalty = 0.0;
     for (const auto& seg : segments) {
         if (!seg.road_edge || !seg.center_side_reliable ||
             std::abs(seg.center_signed) < 1e-6)
             continue;
         if (seg.len < 2.0)
+            continue;
+        // 与 roadEdgeOutsidePenaltyWithSkip 的有限影响域一致。旧实现遗漏
+        // 这一步，将远处路缘外推为无限半平面，产生无法消除的伪违规和反复优化。
+        const double dx = std::max({seg.bbox.min_pt.x() - pt.x(),
+                                    pt.x() - seg.bbox.max_pt.x(), 0.0});
+        const double dy = std::max({seg.bbox.min_pt.y() - pt.y(),
+                                    pt.y() - seg.bbox.max_pt.y(), 0.0});
+        if (dx * dx + dy * dy > max_influence_dist * max_influence_dist)
             continue;
         Vec2d d = seg.b - seg.a;
         double len2 = d.squaredNorm();
@@ -89,18 +90,12 @@ static double roadEdgeOutsidePenaltyCached(
         double t = std::max(0.0, std::min(1.0, (pt - seg.a).dot(d) / len2));
         if (t <= 0.02 || t >= 0.98)
             continue;
-        Vec2d closest = seg.a + t * d;
-        double dist2 = (pt - closest).squaredNorm();
-        if (dist2 < best_dist) {
-            best_dist = dist2;
-            best = &seg;
-            best_signed = cross2d(d, pt - seg.a) / seg.len;
-        }
+        const double center_sign = seg.center_signed > 0.0 ? 1.0 : -1.0;
+        const double signed_distance = cross2d(d, pt - seg.a) / seg.len;
+        max_penalty = std::max(
+            max_penalty, std::max(0.0, -center_sign * signed_distance - tol));
     }
-    if (!best || best_dist > max_influence_dist * max_influence_dist)
-        return 0.0;
-    double center_sign = best->center_signed > 0.0 ? 1.0 : -1.0;
-    return std::max(0.0, -center_sign * best_signed - tol);
+    return max_penalty;
 }
 
 static double roadEdgeDistanceCached(
@@ -148,8 +143,10 @@ double PenaltyCost::evalObstacle(const BezierCurve& c) const {
 
 /// 边界线穿越惩罚:
 /// 1. 曲线除真实首/尾连接点外与任意Boundary相交、贴合或重叠均为硬惩罚;
-/// 2. RoadEdge按"路口中心所在侧"定义可行半平面, 曲线越到外侧时施加连续距离惩罚。
+/// 2. RoadEdge在有限边段的3m邻域内按中心侧施加外侧惩罚，与最终审计一致。
 double PenaltyCost::evalBoundary(const BezierCurve& c) const {
+    if (c.empty())
+        return 0.0;
     double cost = 0;
     constexpr int S = 24;
     std::vector<Vec2d> cp;
@@ -158,12 +155,23 @@ double PenaltyCost::evalBoundary(const BezierCurve& c) const {
         for (int i = 0; i <= S; ++i)
             cp.push_back(seg.evaluate((double)i / S));
 
+    std::vector<BoundingBox2d> sample_boxes(cp.size() - 1);
+    for (std::size_t i = 0; i + 1 < cp.size(); ++i) {
+        sample_boxes[i].expand(cp[i]);
+        sample_boxes[i].expand(cp[i + 1]);
+        // 保留相交谓词的浮点容差，剪枝只排除不可能接触的有限线段。
+        sample_boxes[i].min_pt -= Vec2d(1e-8, 1e-8);
+        sample_boxes[i].max_pt += Vec2d(1e-8, 1e-8);
+    }
     for (auto& bs : cache_.bnd_segs)
-        for (int ci = 0; ci + 1 < (int)cp.size(); ++ci)
+        for (int ci = 0; ci + 1 < (int)cp.size(); ++ci) {
+            if (!sample_boxes[ci].intersects(bs.bbox))
+                continue;
             if (segmentHasForbiddenBoundaryContact(
                     cp[ci], cp[ci + 1], bs.a, bs.b,
                     cp.front(), cp.back(), kConnectionPointTolerance))
                 cost += 25.0;
+        }
 
     for (int i = 1; i + 1 < (int)cp.size(); ++i) {
         if ((cp[i] - cp.front()).norm() <= kConnectionPointTolerance ||
@@ -174,6 +182,10 @@ double PenaltyCost::evalBoundary(const BezierCurve& c) const {
     }
 
     if (road_edge_clearance > 0.0) {
+        const double required_clearance = roadEdgeClearanceForEndpoints(
+            road_edge_clearance,
+            roadEdgeDistanceCached(cp.front(), cache_.bnd_segs),
+            roadEdgeDistanceCached(cp.back(), cache_.bnd_segs));
         for (int i = 1; i + 1 < (int)cp.size(); ++i) {
             if ((cp[i] - cp.front()).norm() <= kConnectionPointTolerance ||
                 (cp[i] - cp.back()).norm() <= kConnectionPointTolerance)
@@ -181,7 +193,7 @@ double PenaltyCost::evalBoundary(const BezierCurve& c) const {
             double d_edge = roadEdgeDistanceCached(cp[i], cache_.bnd_segs);
             if (!std::isfinite(d_edge))
                 continue;
-            double deficit = road_edge_clearance - d_edge;
+            double deficit = required_clearance - d_edge;
             if (deficit > 0.0)
                 cost += deficit * deficit * 20.0;
         }
@@ -518,17 +530,12 @@ void PenaltyCost::addSmoothGrad(
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  次要项(边界/围栏/簇/人行横道)的数值梯度
-//  仅当这些项代价非零时运行 → 收敛后的干净迭代中跳过。
-//  性能优化: 直接修改控制点而非curveFromParams重建
+//  复用主operator已算出的曲线和激活项，避免每次求梯度再完整评估一次。
+//  仅当对应代价非零时运行；扰动后的代价仍使用原采样和精确谓词。
 // ─────────────────────────────────────────────────────────────────────────────
 void PenaltyCost::addNumericGrad(
-        const VecXd &params, double wb, double wf, double wc, double wx, VecXd &grad) {
-    BezierCurve c0 = full_param_mode ? curveFromParamsFull(params, proto) : curveFromParams(params, proto);
-    enforceG1(c0, start_tan_dir, end_tan_dir, constrain_single_cubic_axes);
-    bool nb = (wb > 1e-6 && evalBoundary(c0) > 1e-9);
-    bool nf = (wf > 1e-6 && evalFence(c0) > 1e-9);
-    bool nc = (wc > 1e-6 && evalCluster(c0) > 1e-9);
-    bool nx = (wx > 1e-6 && evalCrosswalk(c0) > 1e-9);
+        const VecXd &params, const BezierCurve& c0,
+        bool nb, bool nf, bool nc, bool nx, VecXd &grad) {
     if (!nb && !nf && !nc && !nx)return;
     const double h = 1e-4;
     const double inv_2h = 1.0 / (2 * h);
@@ -536,10 +543,10 @@ void PenaltyCost::addNumericGrad(
     // 性能优化: 直接对c0的控制点扰动,避免每次curveFromParams重建
     auto evalAt = [&](const BezierCurve& cv) -> double {
         double f = 0;
-        if (nb)f += wb * evalBoundary(cv);
-        if (nf)f += wf * evalFence(cv);
-        if (nc)f += wc * evalCluster(cv);
-        if (nx)f += wx * evalCrosswalk(cv);
+        if (nb)f += weights.boundary * evalBoundary(cv);
+        if (nf)f += weights.fence * evalFence(cv);
+        if (nc)f += weights.cluster * evalCluster(cv);
+        if (nx)f += weights.crosswalk * evalCrosswalk(cv);
         return f;
     };
 
@@ -623,7 +630,11 @@ double PenaltyCost::operator()(const VecXd& params, VecXd& grad) {
     addObstacleGrad(c, params, weights.obstacle, grad);
 
     // 数值差分,当代价为0时跳过(收敛后常见)
-    addNumericGrad(params, weights.boundary, weights.fence, weights.cluster, weights.crosswalk, grad);
+    addNumericGrad(params, c,
+                   weights.boundary > 1e-6 && f_boundary > 1e-9,
+                   weights.fence > 1e-6 && f_fence > 1e-9,
+                   weights.cluster > 1e-6 && f_cluster > 1e-9,
+                   weights.crosswalk > 1e-6 && f_xwalk > 1e-9, grad);
 
     return f;
 }

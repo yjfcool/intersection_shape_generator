@@ -10,7 +10,7 @@ public:
         const LBFGSConfig& cfg = {},
         const ConnectivityDirectionConfig& direction_cfg = {});
 
-    /// 生成全部连通曲线
+    /// 生成输入中的机动挂接曲线。
     /// @param out_ms 输出优化耗时(毫秒)
     std::vector<ConnectivityCurve> generate(const IntersectionInput&, SDFField&, double* out_ms = nullptr);
 

@@ -367,7 +367,12 @@ def stage_perf(args, ctx):
                "--repeat", str(args.repeat)]
         code, secs = run_cmd(cmd, os.path.join(ctx["logs"], "perf.log"))
         print("  性能 完成 exit=%d %.1fs" % (code, secs), flush=True)
-        if code != 0:
+        # diag_gen_time 用exit=1报告任一次硬超限；有对应CSV错误时属于
+        # 正常完成的验收失败，不能再伪造一条“工具异常退出”。缺少证据仍报异常。
+        measured_limit_failure = code == 1 and any(
+            row["check"] == "perf.generation_max_ms" and row["severity"] == "error"
+            for row in read_findings_csv(csv_path))
+        if code != 0 and not measured_limit_failure:
             findings.append(new_finding(
                 "perf", "suite", "suite.tool_error", "-", "diag_gen_time", "error",
                 detail="性能工具异常退出 exit=%d，详见 logs/perf.log" % code,

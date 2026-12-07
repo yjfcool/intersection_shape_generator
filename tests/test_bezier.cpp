@@ -114,6 +114,40 @@ TEST_CASE("ordinary straight single cubic clamps lateral and oversized handles",
     CHECK_THAT(curveChordBudgetOvershoot(c), WithinAbs(0.0, 1e-12));
 }
 
+TEST_CASE("declared skew straight uses chord budget while turns keep their intersection cap",
+          "[bezier][constraints][skew_straight]") {
+    // 端点弦偏离进入方向，交点距入口仅约6m；这不是直行把手的业务上限。
+    // 左右转仍须留在方向三角形中，不能随本次直行修复一起放宽。
+    const Vec2d p0(0, 0), p1(76, 24), t0(1, 0), t1(1, 0.35);
+    const auto straight = ordinarySingleCubicHandleBounds(
+        p0, t0, p1, t1, true, ConnTurnType::Straight);
+    const auto turn = ordinarySingleCubicHandleBounds(
+        p0, t0, p1, t1, true, ConnTurnType::TurnLeft);
+    REQUIRE(turn.has_direction_intersection);
+    CHECK(turn.start_max < 0.1 * (p1 - p0).norm());
+    CHECK_FALSE(straight.has_direction_intersection);
+    CHECK_THAT(straight.start_max, WithinAbs((p1 - p0).norm(), 1e-9));
+    BezierCurve curve;
+    curve.segs.push_back(makeCubicG1(p0, t0, p1, t1, 0.4));
+    CHECK(ordinarySingleCubicControlsValid(
+        curve, p0, t0, p1, t1, 1e-5, true, ConnTurnType::Straight));
+    CHECK_FALSE(ordinarySingleCubicControlsValid(
+        curve, p0, t0, p1, t1, 1e-5, true, ConnTurnType::TurnLeft));
+    curve.segs.front().ctrl[1] += Vec2d(0, 0.5);
+    CHECK_FALSE(ordinarySingleCubicControlsValid(
+        curve, p0, t0, p1, t1, 1e-5, true, ConnTurnType::Straight));
+    constrainOrdinarySingleCubicControls(
+        curve, p0, t0, p1, t1, true, ConnTurnType::Straight);
+    CHECK(ordinarySingleCubicControlsValid(
+        curve, p0, t0, p1, t1, 1e-5, true, ConnTurnType::Straight));
+    CHECK(cubicControlPolygonMonotone(curve.segs.front()));
+    // 弦预算仍禁止两侧同时吃满弦长的控制多边形倒序。
+    curve.segs.front().ctrl[1] = p0 + straight.start_max * straight.start_dir;
+    curve.segs.front().ctrl[2] = p1 - straight.end_max * straight.end_dir;
+    CHECK_FALSE(ordinarySingleCubicControlsValid(
+        curve, p0, t0, p1, t1, 1e-5, true, ConnTurnType::Straight));
+}
+
 TEST_CASE("chord projection budget rejects folded control polygons",
           "[bezier][constraints]") {
     // 近直行几何：makeCubicG1 的两个把手都等于 alpha*|chord|，因此预算
@@ -201,6 +235,66 @@ TEST_CASE("BezierCurve arcLength is positive", "[bezier]") {
     REQUIRE(len < 5.5);
 }
 
+TEST_CASE("Arc sampling memo preserves results after edits and eviction", "[bezier][sampling_cache]") {
+    // 独立保留原算法作对照：缓存不得改变任何采样点、末点或跨段累计顺序。
+    const auto reference = [](const BezierCurve& curve, int n) {
+        double length = 0.0;
+        for (const auto& segment : curve.segs) length += segment.arcLength();
+        const double step = length / (n - 1);
+        double accumulated = 0.0, target = step;
+        std::vector<Vec2d> points{curve.startPt()};
+        for (const auto& segment : curve.segs) {
+            Vec2d previous = segment.ctrl[0];
+            for (int i = 1; i <= 50; ++i) {
+                const Vec2d current = segment.evaluate(i * (1.0 / 50));
+                const double distance = (current - previous).norm();
+                while (accumulated + distance >= target && (int)points.size() < n - 1) {
+                    const double f = (target - accumulated) / (distance + 1e-12);
+                    points.push_back(previous + f * (current - previous));
+                    target += step;
+                }
+                accumulated += distance;
+                previous = current;
+            }
+        }
+        while ((int)points.size() >= n) points.pop_back();
+        points.push_back(curve.endPt());
+        return points;
+    };
+    BezierCurve curve;
+    curve.segs.push_back(makeCubicG1(Vec2d(0, 0), Vec2d(1, 0),
+                                   Vec2d(12, 9), Vec2d(0, 1), 0.35));
+    curve.segs.push_back(makeCubicG1(Vec2d(12, 9), Vec2d(0, 1),
+                                   Vec2d(8, 20), Vec2d(-1, 0), 0.28));
+    const auto verify = [&](const BezierCurve& candidate) {
+        double length = 0.0;
+        for (const auto& segment : candidate.segs) length += segment.arcLength();
+        CHECK(candidate.arcLength() == length);
+        for (int count : {3, 32, 128, 256}) {
+            const auto actual = candidate.sampleByArcLength(count);
+            const auto expected = reference(candidate, count);
+            REQUIRE(actual.size() == expected.size());
+            bool equal = true;
+            for (std::size_t i = 0; i < actual.size(); ++i)
+                equal = equal && actual[i].x() == expected[i].x() &&
+                                 actual[i].y() == expected[i].y();
+            CHECK(equal);
+        }
+    };
+    verify(curve);
+    curve.segs[0].ctrl[1].y() += 1e-10;  // 不能用小数截断键返回修改前的采样。
+    verify(curve);
+    const BezierCurve copy = curve;
+    for (int i = 0; i < 600; ++i) {
+        BezierCurve other = curve;
+        other.segs[0].ctrl[1].x() += i * 0.0123;
+        (void)other.sampleByArcLength(32);
+    }
+    verify(copy);  // 覆盖直接映射槽位碰撞及淘汰后的重建。
+    curve.segs.pop_back();
+    verify(curve);
+}
+
 TEST_CASE("curveToParams / curveFromParams round-trip", "[bezier]") {
     std::vector<Vec2d> pts = {Vec2d(0,0), Vec2d(4,3), Vec2d(8,0)};
     std::vector<Vec2d> tans = {Vec2d(1,0), Vec2d(1,0), Vec2d(1,0)};
@@ -240,4 +334,46 @@ TEST_CASE("segmentsIntersect basic", "[curve_utils]") {
 TEST_CASE("segmentsIntersect parallel lines do not intersect", "[curve_utils]") {
     Vec2d a(0,0), b(2,0), c(0,1), d(2,1);
     REQUIRE_FALSE(segmentsIntersect(a,b,c,d));
+}
+
+TEST_CASE("shallow turn arc floor does not force a straight connection to bulge",
+          "[curve_utils][straight_family]") {
+    // 14°的理想圆弧本身仅增加约0.25%长度；旧1.005地板连它都拒绝。
+    // 同时锁住90°原有门槛，避免修复近直行时放松普通转弯形态。
+    const double shallow = 14.0 * M_PI / 180.0;
+    const double circle_ratio = shallow / (2.0 * std::sin(0.5 * shallow));
+    CHECK(ordinaryTurnArcChordFloor(shallow, 100.0) < circle_ratio);
+    CHECK(ordinaryTurnArcChordFloor(shallow, 100.0) < 1.002);
+    CHECK(ordinaryTurnArcChordRestoreFloor(shallow, 100.0) < 1.002);
+    CHECK(ordinaryTurnArcChordFloor(0.0, 100.0) == 1.0);
+    CHECK_THAT(ordinaryTurnArcChordFloor(M_PI / 2.0, 100.0),
+               WithinAbs(1.06, 1e-12));
+    CHECK(ordinaryTurnArcChordRestoreFloor(M_PI / 2.0, 100.0) > 1.07);
+}
+
+TEST_CASE("ordinary single cubic floor follows asymmetric direction geometry",
+          "[curve_utils][ordinary_single_necessity]") {
+    // 方向交点距两端分别4m/50m；90度切向并不意味着能在此端点上拟合圆弧。
+    const auto make = [](double a, double b) {
+        BezierCurve curve;
+        BezierSegment segment;
+        segment.ctrl = {{Vec2d(-a, 0), Vec2d(-a / 3.0, 0),
+                         Vec2d(0, -b / 3.0), Vec2d(0, -b)}};
+        curve.segs.push_back(segment);
+        return curve;
+    };
+    const auto balanced = make(30, 30);
+    CHECK_THAT(ordinaryCurveArcChordFloor(balanced, balanced.endPt().norm() * std::sqrt(2.0)),
+               WithinAbs(1.06, 1e-12));
+    const auto skewed = make(4, 50);
+    const double chord = (skewed.endPt() - skewed.startPt()).norm();
+    const double floor = ordinaryCurveArcChordFloor(skewed, chord);
+    CHECK(floor > 1.0);
+    CHECK(floor < ordinaryTurnArcChordFloor(M_PI / 2.0, chord));
+    CHECK(skewed.arcLength() / chord >= floor);
+    auto transformed = skewed;
+    for (auto& segment : transformed.segs)
+        for (auto& point : segment.ctrl)
+            point = Vec2d(-point.y(), point.x()) + Vec2d(100, -60);
+    CHECK_THAT(ordinaryCurveArcChordFloor(transformed, chord), WithinAbs(floor, 1e-12));
 }

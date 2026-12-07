@@ -77,11 +77,13 @@ bool curvesIntersectBusiness(const BezierCurve&, const BezierCurve&, double ep =
 /// 曲线自身相交判定：排除首尾相接的情况
 bool curveSelfIntersectsBusiness(const BezierCurve&, double ep = 0.01);
 
-/// 计算普通单段曲线的端点方向和把手上下界。
+/// 计算普通单段曲线的端点方向和把手上下界。显式直行始终使用弦长预算，
+/// 不因道路方向偏斜而误用左右转的方向交点上限；未知类型保留几何分类。
 OrdinarySingleCubicHandleBounds ordinarySingleCubicHandleBounds(
     const Vec2d& p0, const Vec2d& start_tan,
     const Vec2d& p1, const Vec2d& end_tan,
-    bool cap_at_direction_intersection = true);
+    bool cap_at_direction_intersection = true,
+    ConnTurnType declared_turn = ConnTurnType::Unknown);
 
 /// 单段三次 Bezier 的控制多边形是否沿自身弦单调，即 `proj(P1) <= proj(P2)`
 /// （投影取到弦方向上）。
@@ -133,13 +135,15 @@ double curveChordBudgetOvershoot(const BezierCurve& curve);
 void constrainOrdinarySingleCubicControls(
     BezierCurve& curve, const Vec2d& p0, const Vec2d& start_tan,
     const Vec2d& p1, const Vec2d& end_tan,
-    bool cap_at_direction_intersection = true);
+    bool cap_at_direction_intersection = true,
+    ConnTurnType declared_turn = ConnTurnType::Unknown);
 
 /// 检查普通单段三次Bezier是否满足端点方向轴、有效范围和弦方向联合预算约束。
 bool ordinarySingleCubicControlsValid(
     const BezierCurve& curve, const Vec2d& p0, const Vec2d& start_tan,
     const Vec2d& p1, const Vec2d& end_tan, double tol = 1e-6,
-    bool cap_at_direction_intersection = true);
+    bool cap_at_direction_intersection = true,
+    ConnTurnType declared_turn = ConnTurnType::Unknown);
 
 /// 共享进入或退出端点的两条单段三次Bezier，其中间两个控制点的连线
 /// (P1→P2) 是否相交。
@@ -246,31 +250,16 @@ bool curvesIntersectBusinessOutsideBalls(const BezierCurve& a,
 /// 曲线为空、`samples_per_seg < 1`、或有效切向不足两个时返回 0。
 double curveTurningSpan(const BezierCurve& curve, int samples_per_seg = 48);
 
-/// 普通转弯曲线 arc/chord 比例的下限（同侧单拱形态的"够弧"口径）。
-///
-/// `turn_angle_rad` 是进入切向与退出切向之间的夹角，`chord_len` 是端点弦长。
-///
-/// 需求 1.4② 把下限写成常数："长距离普通转弯 arc/chord 原则上不低于 1.08，
-/// 短距离不低于 1.03"。但 arc/chord 的下界由转角唯一决定、与"长短"无关：给定
-/// 弦长 c 和首尾切向夹角 θ，弧长最短的 G1 单拱就是圆弧，此时
-/// arc/chord = θ / (2 sin(θ/2))。θ=90° 时该值是 1.1107，1.08 恰好是它的
-/// 97%，1.03 恰好是它的 93%——常数阈值真正表达的是"不低于圆弧的 97%/93%"，
-/// 只是被按 90° 折算成了数字。
-///
-/// 一旦转角变浅，常数就变成不可达的：θ=52° 的圆弧只有 1.036，θ=66° 只有
-/// 1.058，任何满足 1.08 的曲线都必须比圆弧更长，也就是必须鼓包或走 S 形，
-/// 与同一条需求"不能被压成 S 弯"直接矛盾。100000385-u 的 69/70/71/83/84/85/86
-/// 就是这样被误判的：它们的转角只有 52°~67°，实测比例 1.037~1.049 已经达到
-/// 甚至超过同转角圆弧（83/84/85/86 分别为圆弧的 100.1%~100.7%），却因为
-/// 弦长大于 12m 而被拿去和 1.06 比较。
-///
-/// 因此这里以"按转角折算的圆弧基准比例"为准：长弦取圆弧的 97%、短弦（<12m，
-/// 起停段占比大、几何余量小）取 93%，θ=90° 时与需求写明的 1.08 / 1.03 完全
-/// 一致。同时把需求原有的业务常数（长弦 1.06、短弦 1.02）保留为**上界**：转角
-/// 足够大时仍按常数裁定，只有圆弧本身都达不到常数的浅转才让位给圆弧基准。
-/// 于是这条口径只做一件事——把不可达的阈值降到可达，不放松任何原本可达的场景。
-/// 另有 1.005 的绝对地板，使近乎直行的浅转不会退化成"任意比例合法"。
+/// 普通转弯的角度基准下限：按首尾切向夹角对应的圆弧比例折算，
+/// 并以长弦1.06、短弦1.02为上界。浅转的最小增量按转角平方趋零。
+/// 这是形态策略，不是固定端点/G1条件下弧长的数学下界；两侧方向交点
+/// 距离不相等时，实际单段准入须使用 ordinaryCurveArcChordFloor。
 double ordinaryTurnArcChordFloor(double turn_angle_rad, double chord_len);
+
+/// 单段转向还受方向交点两侧的长度比例限制。以端点和正向交点构成的
+/// 二次转向弧为几何基准，保留其弧长增量的97%；等长转弯仍用原角度门槛。
+/// 无正向交点或多段曲线沿用角度判据；曲率、单拱、G1及物理约束独立检查。
+double ordinaryCurveArcChordFloor(const BezierCurve& curve, double chord_len);
 
 /// 形态恢复目标的 arc/chord 下限，口径同 ordinaryTurnArcChordFloor，但业务常数
 /// 上界取需求里更严的一档（长弦 1.08、短弦 1.03）。它用于"这条曲线是否值得再

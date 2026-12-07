@@ -154,7 +154,10 @@ inline Polygon2d polygon2dFromJson(const nlohmann::json& j) {
     if (j.contains("outer")) {
         const nlohmann::json& outer = j["outer"];
         for (size_t i = 0; i < outer.size(); ++i) {
-            poly.outer.push_back(vec3dFromJson(outer[i]));
+            auto v = vec3dFromJson(outer[i]);
+            if (poly.outer.size() > 0 && poly.outer.at(poly.outer.size()-1)==v)
+                continue;
+            poly.outer.push_back(v);
         }
     }
 
@@ -164,7 +167,10 @@ inline Polygon2d polygon2dFromJson(const nlohmann::json& j) {
             std::vector<Vec3d> hole;
             const nlohmann::json& hole_json = holes[h_idx];
             for (size_t i = 0; i < hole_json.size(); ++i) {
-                hole.push_back(vec3dFromJson(hole_json[i]));
+                auto v = vec3dFromJson(hole_json[i]);
+                if (hole.size() > 0 && hole.at(hole.size()-1)==v)
+                    continue;
+                hole.push_back(v);
             }
             poly.holes.push_back(hole);
         }
@@ -234,7 +240,8 @@ inline nlohmann::json laneToJson(const Lane& l) {
     j["id"] = l.id;
     j["left_edge_id"] = l.left_edge_id;
     j["right_edge_id"] = l.right_edge_id;
-    j["motoway"] = l.motoway;
+    j["lane_type"] = l.lane_type;
+    j["motor_lane"] = l.motor_lane;
     j["width"] = l.width;
     j["geometry"] = lineString2dToJson(l.geometry);
     j["attrs"] = detail::mapToAttrMapJson(l.attrs);
@@ -255,8 +262,11 @@ inline Lane laneFromJson(const nlohmann::json& j) {
     if (j.contains("right_edge_id")) {
         l.right_edge_id = j["right_edge_id"].get<std::string>();
     }
-    if (j.contains("motoway")) {
-        l.motoway = j["motoway"].get<bool>();
+    if (j.contains("lane_type")) {
+        l.lane_type = j["lane_type"].get<int>();
+    }
+    if (j.contains("motor_lane")) {
+        l.motor_lane = (MotorLaneType)(j["motor_lane"].get<int>());
     }
     if (j.contains("width")) {
         l.width = j["width"].get<double>();
@@ -319,7 +329,7 @@ inline nlohmann::json connectivityToJson(const Connectivity& conn) {
     j["turn_type"] = static_cast<int>(conn.turn_type);
     j["enterGroupId"] = conn.enterGroupId;
     j["exitGroupId"] = conn.exitGroupId;
-    j["lane_type"] = static_cast<int>(conn.lane_type);
+    j["motor_lane"] = static_cast<int>(conn.motor_lane);
     j["fixed_shape"] = (conn.fixed_shape ? 1 : 0);
     if (!conn.geometry.points.empty()) {
         j["geometry"] = lineString2dToJson(conn.geometry);
@@ -348,8 +358,8 @@ inline Connectivity connectivityFromJson(const nlohmann::json& j) {
     if (j.contains("exitGroupId")) {
         conn.exitGroupId = j["exitGroupId"].get<std::string>();
     }
-    if (j.contains("lane_type")) {
-        conn.lane_type = static_cast<MotorLaneType>(j["lane_type"].get<int>());
+    if (j.contains("motor_lane")) {
+        conn.motor_lane = static_cast<MotorLaneType>(j["motor_lane"].get<int>());
     }
     if (j.contains("fixed_shape")) {
         conn.fixed_shape = j["fixed_shape"].get<int>();
@@ -567,8 +577,8 @@ inline nlohmann::json connectivityCurveToJson(const ConnectivityCurve& cc) {
     j["entry_lane_id"] = cc.entry_lane_id;
     j["exit_lane_id"] = cc.exit_lane_id;
     j["turn_type"] = static_cast<int>(cc.turn_type);
-    j["lane_type"] = static_cast<int>(cc.lane_type);
-    j["logic_type"] = static_cast<int>(cc.logic_type);
+    j["motor_lane"] = static_cast<int>(cc.motor_lane);
+    j["motor_logic"] = static_cast<int>(cc.motor_logic);
     j["fixed_shape"] = (cc.fixed_shape ? 1 : 0);
     j["update_shape"] = (cc.update_shape ? 1 : 0);
     LineString2d geometry = cc.geometry;

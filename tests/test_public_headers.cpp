@@ -1,3 +1,5 @@
+#include "generation/ordered_fan_initializer.h"
+#include "constraints/lane_mouth_constraint.h"
 #include "intersection_shape_generator.h"
 #include "constraints/cluster_constraint.h"
 #include "constraints/constraint_evaluator.h"

@@ -75,7 +75,7 @@ UTurnSolverResult UTurnMultiConstraintSearch::search(
     // 同簇交叉权重最高；一次非豁免交叉比形态细节更严重。
     const double W_CROSS  = 1000.0;
     const double W_OBST   =  200.0;   // 每米障碍物侵入惩罚。
-    const double W_BOUNDARY = 500.0;  // RoadEdge穿越或mode=2非端点1m净距惩罚。
+    const double W_BOUNDARY = 500.0;  // RoadEdge穿越或mode=2动态净距亏欠惩罚。
     const double W_FENCE  =  200.0;   // 每米围栏越界惩罚。
     const double W_G1     =   50.0;   // G1 硬门槛之后的排序项。
     const double W_MAXK   =   20.0;   // 曲率超过1.0后的惩罚。
@@ -94,7 +94,7 @@ UTurnSolverResult UTurnMultiConstraintSearch::search(
         if (!std::isfinite(incumbent.cost))
             return true;
         // 避让约束优先于同簇交叉排序；mode=2 RoadEdge 还必须保留
-        // 非端点1m净距，不能只靠后处理对普通转向修复。
+        // 名义1m净距由统一判据按首尾端点距离折算，不能只靠后处理修复。
         bool bad = physical_bad(obst_pen, boundary_pen, fence_ovf);
         bool incumbent_bad = physical_bad(
             incumbent.obst_pen, incumbent.boundary_pen, incumbent.fence_overflow);
@@ -181,7 +181,8 @@ UTurnSolverResult UTurnMultiConstraintSearch::search(
         }
     }
 
-    auto enforce_fence = !input.area.is_rough && !input.area.geometry.outer.empty();
+    // 粗糙面仍是输入明确给出的可行域；is_rough 不再关闭围栏约束。
+    auto enforce_fence = !input.area.geometry.outer.empty();
     const Polygon2d& fence = input.area.geometry;
     const std::vector<Crosswalk>& clearance_crosswalks =
         crosswalks_for_clearance ? *crosswalks_for_clearance : input.crosswalks;

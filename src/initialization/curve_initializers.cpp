@@ -167,7 +167,8 @@ BezierCurve FixedShapeInitializer::build(
 // 普通曲线初始化：严格沿端点切向构造单段三次 Bezier 候选。
 BezierCurve OrdinaryCurveInitializer::buildPreferredSingleCubic(
     const Vec2d& entry_point, const Vec2d& entry_tangent,
-    const Vec2d& exit_point, const Vec2d& exit_tangent) const {
+    const Vec2d& exit_point, const Vec2d& exit_tangent,
+    ConnTurnType declared_turn, bool smooth_arc_chord_transition) const {
     BezierCurve curve;
     const Vec2d chord = exit_point - entry_point;
     const double chord_len = chord.norm();
@@ -176,12 +177,13 @@ BezierCurve OrdinaryCurveInitializer::buildPreferredSingleCubic(
 
     const OrdinarySingleCubicHandleBounds bounds =
         ordinarySingleCubicHandleBounds(
-            entry_point, entry_tangent, exit_point, exit_tangent, true);
+            entry_point, entry_tangent, exit_point, exit_tangent, true, declared_turn);
     const Vec2d chord_dir = chord / chord_len;
     const bool straight_like =
-        bounds.start_dir.dot(bounds.end_dir) > 0.90 &&
+        declared_turn == ConnTurnType::Straight ||
+        (bounds.start_dir.dot(bounds.end_dir) > 0.90 &&
         std::abs(cross2d(bounds.start_dir, bounds.end_dir)) < 0.25 &&
-        std::abs(cross2d(bounds.start_dir, chord_dir)) < 0.25;
+        std::abs(cross2d(bounds.start_dir, chord_dir)) < 0.25);
 
     // 直行把手采用等弦中点对应的统一长度；控制点仍分别落在
     // 首、尾切线轴上，因此切线不一致时不强制 C1=C2。
@@ -210,13 +212,36 @@ BezierCurve OrdinaryCurveInitializer::buildPreferredSingleCubic(
     curve.segs.push_back(segment);
     constrainOrdinarySingleCubicControls(
         curve, entry_point, bounds.start_dir,
-        exit_point, bounds.end_dir, true);
+        exit_point, bounds.end_dir, true, declared_turn);
 
-    // 2/3 交点升阶是首选形态而不是无条件硬编码。短急弯若直接采用
-    // 该比例可能产生过高曲率，回退到有界自然弧，后续仍可由候选搜索
-    // 在不破坏同簇和物理约束的前提下微调。
+    // 交点升阶接近弧弦比上限时，先连续过渡到 0.4 倍弦长的有界自然弧。
+    // 原先在 1.35 处直接切换整套把手，导致同族相邻出口分处阈值两侧时
+    // 把手突然翻倍。1.25 以下保留升阶首选，最后 0.10 的弧弦比余量使用
+    // smoothstep 混合；到 1.35 时混合权重及其导数均为零。混合只沿端点
+    // 切向改变把手，并复用控制域投影，既不引入横移也不增加候选搜索。
     if (!straight_like) {
-        const double arc_chord = curve.arcLength() / chord_len;
+        // 默认初始化是高频候选路径，弧长只计算一次。只有连续参照实际
+        // 改写控制点后才重算，避免额外耗时挤占后续联合求解的固定预算。
+        double arc_chord = curve.arcLength() / chord_len;
+        if (smooth_arc_chord_transition && stable_turn_intersection &&
+            arc_chord > 1.25) {
+            const double x = std::max(0.0, std::min(1.0,
+                (1.35 - arc_chord) / 0.10));
+            const double weight = x * x * (3.0 - 2.0 * x);
+            const auto& controls = curve.segs.front().ctrl;
+            const double h0 = (controls[1] - entry_point).norm();
+            const double h1 = (exit_point - controls[2]).norm();
+            curve.segs.front().ctrl[1] = entry_point + bounds.start_dir *
+                (0.4 * chord_len + weight * (h0 - 0.4 * chord_len));
+            curve.segs.front().ctrl[2] = exit_point - bounds.end_dir *
+                (0.4 * chord_len + weight * (h1 - 0.4 * chord_len));
+            constrainOrdinarySingleCubicControls(
+                curve, entry_point, bounds.start_dir,
+                exit_point, bounds.end_dir, true, declared_turn);
+            arc_chord = curve.arcLength() / chord_len;
+        }
+        // 短急弯仍使用原曲率和弧弦比硬门禁；自然参照并不豁免后续物理、
+        // 形态与同簇约束，无法安全采用时仍由原有候选选择器处理。
         const double max_curvature = curve.maxCurvature(40);
         const double max_allowed_curvature = chord_len <= 10.0 ? 6.0 : 2.5;
         if (arc_chord < 1.005 || arc_chord > 1.35 ||
@@ -226,7 +251,7 @@ BezierCurve OrdinaryCurveInitializer::buildPreferredSingleCubic(
                 exit_point, bounds.end_dir, 0.4);
             constrainOrdinarySingleCubicControls(
                 curve, entry_point, bounds.start_dir,
-                exit_point, bounds.end_dir, true);
+                exit_point, bounds.end_dir, true, declared_turn);
         }
     }
     return curve;
@@ -260,10 +285,104 @@ std::vector<BezierCurve> OrdinaryCurveInitializer::buildAlphaCandidates(
     return candidates;
 }
 
+// 障碍凸包外偏移后，分别沿顺/逆时针轮廓寻找首尾可见的最短路径。
+// 路点来自完整障碍轮廓，避免旧“单顶点+半高肩点”仍切入宽安全岛；
+// 每侧仅保留一条路径，搜索规模由障碍顶点数限定，不做路口全局网格搜索。
+std::vector<std::vector<Vec2d>> AvoidanceCandidateGenerator::buildObstacleBypassPaths(
+    const Vec2d& start, const Vec2d& end,
+    const Polygon2d& obstacle, double clearance) const {
+    std::vector<Vec2d> vertices;
+    for (const auto& point : obstacle.outer)
+        vertices.push_back(xyOf(point));
+    std::sort(vertices.begin(), vertices.end(), [](const Vec2d& a, const Vec2d& b) {
+        return a.x() < b.x() || (a.x() == b.x() && a.y() < b.y());
+    });
+    vertices.erase(std::unique(vertices.begin(), vertices.end(),
+        [](const Vec2d& a, const Vec2d& b) { return (a - b).norm() < 1e-8; }), vertices.end());
+    if (vertices.size() < 3)
+        return {};
+    std::vector<Vec2d> hull;
+    for (const auto& point : vertices) {
+        while (hull.size() >= 2 && cross2d(
+                hull.back() - hull[hull.size() - 2], point - hull.back()) <= 1e-9)
+            hull.pop_back();
+        hull.push_back(point);
+    }
+    const std::size_t lower_size = hull.size();
+    for (int i = static_cast<int>(vertices.size()) - 2; i >= 0; --i) {
+        while (hull.size() > lower_size && cross2d(
+                hull.back() - hull[hull.size() - 2], vertices[i] - hull.back()) <= 1e-9)
+            hull.pop_back();
+        hull.push_back(vertices[i]);
+    }
+    hull.pop_back();
+    if (hull.size() < 3)
+        return {};
+    std::vector<Vec2d> ring;
+    const int count = static_cast<int>(hull.size());
+    for (int i = 0; i < count; ++i) {
+        const Vec2d before = (hull[i] - hull[(i + count - 1) % count]).normalized();
+        const Vec2d after = (hull[(i + 1) % count] - hull[i]).normalized();
+        const Vec2d n0(before.y(), -before.x());
+        const Vec2d n1(after.y(), -after.x());
+        ring.push_back(hull[i] + std::max(0.0, clearance) * (n0 + n1) /
+            std::max(1e-6, 1.0 + n0.dot(n1)));
+    }
+    // 对凸多边形裁剪线段参数区间；仅在内部具有正长度时判为不可见，
+    // 因此精确落在切点/轮廓边上的接触仍可作为外偏移路径。
+    const auto visible = [&](const Vec2d& a, const Vec2d& b) {
+        double lo = 0.0, hi = 1.0;
+        for (int i = 0; i < count; ++i) {
+            const Vec2d edge = ring[(i + 1) % count] - ring[i];
+            const double value = cross2d(edge, a - ring[i]) - 1e-7 * edge.norm();
+            const double slope = cross2d(edge, b - a);
+            if (std::abs(slope) < 1e-12) {
+                if (value <= 0.0) return true;
+            } else if (slope > 0.0) {
+                lo = std::max(lo, -value / slope);
+            } else {
+                hi = std::min(hi, -value / slope);
+            }
+            if (lo >= hi) return true;
+        }
+        return lo >= hi;
+    };
+    std::vector<bool> from_start(count), from_end(count);
+    for (int i = 0; i < count; ++i) {
+        from_start[i] = visible(start, ring[i]);
+        from_end[i] = visible(end, ring[i]);
+    }
+    std::vector<std::vector<Vec2d>> paths;
+    for (int direction : {1, -1}) {
+        double best_length = std::numeric_limits<double>::infinity();
+        std::vector<Vec2d> best;
+        for (int i = 0; i < count; ++i) {
+            if (!from_start[i]) continue;
+            std::vector<Vec2d> path{start, ring[i]};
+            double length = (start - ring[i]).norm();
+            for (int step = 0; step < count; ++step) {
+                const int j = (i + direction * step + count) % count;
+                if (step > 0) {
+                    length += (ring[j] - path.back()).norm();
+                    path.push_back(ring[j]);
+                }
+                const double total = length + (end - ring[j]).norm();
+                if (from_end[j] && total < best_length) {
+                    best_length = total;
+                    best = path;
+                    best.push_back(end);
+                }
+            }
+        }
+        if (!best.empty()) paths.push_back(std::move(best));
+    }
+    return paths;
+}
+
 // 物理避让初始化：将有序路点转换为保持首尾切向的分段曲线。
 BezierCurve AvoidanceCandidateGenerator::buildWaypointCurve(
     const std::vector<Vec2d>& points, const Vec2d& start_tangent,
-    const Vec2d& end_tangent) const {
+    const Vec2d& end_tangent, double alpha) const {
     if (points.size() < 2)
         return BezierCurve();
     std::vector<Vec2d> tangents(points.size(), Vec2d(1, 0));
@@ -277,7 +396,9 @@ BezierCurve AvoidanceCandidateGenerator::buildWaypointCurve(
         tangents[i] = direction.norm() > 1e-8
             ? direction.normalized() : tangents[i - 1];
     }
-    return makeCurveFromKnots(points, tangents, 0.34);
+    // alpha 控制每个路点处的切向把手长度。绕狭窄安全岛时使用较短把手，
+    // 避免三次曲线在路点之间过冲到输入路口面外；默认值保持原有平滑形态。
+    return makeCurveFromKnots(points, tangents, alpha);
 }
 
 // U-turn 初始化：构造轴向平齐的单段或三段几何表达。

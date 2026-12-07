@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/scene_view.h"
+#include "constraints/lane_mouth_constraint.h"
 
 #include <unordered_map>
 
@@ -25,8 +26,9 @@ struct SceneContext {
     const SDFField* coarse_sdf = nullptr;
     const ClusterTopology* cluster_topology = nullptr;
     std::unordered_map<ConnId, TurnMetadata> turn_metadata;
+    std::vector<Boundary> lane_mouths;  ///< 本次输入真实车道横断面的只读快照。
 
-    explicit SceneContext(const IntersectionInput& input) : view(input) {
+    explicit SceneContext(const IntersectionInput& input) : view(input), lane_mouths(laneMouthBoundaries(input)) {
         for (const auto& conn : input.connectivities) {
             TurnMetadata metadata;
             metadata.turn = conn.turn_type;

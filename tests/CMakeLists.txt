@@ -34,6 +34,8 @@ add_ig_test(test_refactored_modules)
 add_ig_test(test_nonmotor_backbone_extractor)
 add_ig_test(test_nonmotor_connectivity_generator)
 add_ig_test(test_perf_caches)
+add_ig_test(test_shapefile)
+add_ig_test(test_fixed_shape_policy)
 
 # Compile-only public-header self-containment check; no Catch2 dependency needed.
 add_executable(test_public_headers test_public_headers.cpp)

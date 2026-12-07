@@ -47,7 +47,8 @@ struct NonMotorBackboneEdge {
     std::string to;
     NonMotorBackboneEdgeType type = NonMotorBackboneEdgeType::Gap;
     LineString2d geometry;
-    /// 原始横道/安全岛面ID；合并、拆边时保留，Gap不冒充任何来源面。
+    /// 原始横道/安全岛面ID；完全无横道或局部掉头组缺横道时使用group_<组ID>虚拟骨干来源。
+    /// 合并、拆边时保留；虚拟来源不是实际横道面，Gap不冒充任何来源面。
     std::vector<std::string> source_surface_ids;
     bool ring = false;
     bool branch = false;
@@ -70,6 +71,9 @@ struct NonMotorBackbone {
     size_t connected_components = 0;
     /// 无法在搜索范围内安全补连时的诊断，不通过越界/穿障伪造连通。
     std::vector<std::string> diagnostics;
+    /// 作为骨干来源的外围机动直行几何；非机动布局须保留其占位，防止沿来源生成正长度重叠。
+    /// 仅内存中的同次生成依赖，不改变输入fixed_shape/motor_lane，也不作为来源横道面。
+    std::vector<ConnectivityCurve> straight_gap_sources;
 };
 
 }  // namespace isg

@@ -28,7 +28,9 @@ BezierCurve CurveOptimizer::optimize(
     cost.sdf = &sdf;
     cost.boundaries = input.boundaries;
     cost.road_center = boundarySafetyCenter(input);
-    if (options.enforce_fence && !input.area.is_rough)
+    // is_rough 只表示路口面的精度，不表示可以越过其外环；只要存在输入面，
+    // 优化器就必须把它作为真实可行域边界。
+    if (options.enforce_fence && !input.area.geometry.outer.empty())
         cost.fence = input.area.geometry;
     cost.siblings = siblings;
     cost.obstacle_clearance = options.obstacle_clearance;

@@ -36,24 +36,18 @@ ConstraintReport ConstraintEvaluator::evaluate(const BezierCurve& curve,
     }
     if (profile.enforce_fence && !context.view.input().area.geometry.outer.empty() &&
         !curveInsideFence(curve, context.view.input().area.geometry, profile.samples)) {
-        // 越界分两类：面本身不含"两个固定连接点之间的直线弦"时，任何曲线都出不来，
-        // 外溢是输入面画小了（右转被切角尤甚），记 Exempt 并带上定量证据；反之才是
-        // 生成器把曲线画到了比直连还差的位置，记 Violated。判据见 fence_check.h。
+        // 即使输入面是 rough，面外仍是硬约束；弦外溢只能作为诊断信息，不能把
+        // 实际输出曲线越界静默标为 Exempt。若面本身切掉了连接弦，候选会在
+        // 生成阶段被拒绝，最终审计仍明确报告不可行。
         const Polygon2d& fence = context.view.input().area.geometry;
         const int n = std::max(32, profile.samples * 2);
         const double curve_overflow = curveFenceOverflow(curve, fence, n);
-        const double chord_overflow =
-            fenceChordOverflow(fence, curve.startPt(), curve.endPt(), n);
-        const bool forced = fenceOverflowForcedByFace(curve_overflow, chord_overflow);
         ConstraintResult result;
         result.id = "fence.containment";
         result.severity = ConstraintSeverity::Hard;
-        result.state = forced ? ConstraintState::Exempt : ConstraintState::Violated;
-        result.violation = forced ? 0.0 : curve_overflow - chord_overflow;
-        result.reason = forced
-            ? "curve leaves coarse intersection fence, but the fence itself excludes "
-              "the straight chord between the two fixed connection points"
-            : "curve leaves coarse intersection fence beyond the chord-forced floor";
+        result.state = ConstraintState::Violated;
+        result.violation = curve_overflow;
+        result.reason = "curve leaves input intersection fence";
         report.results.push_back(result);
     }
 
@@ -110,9 +104,7 @@ ConstraintReport ConstraintEvaluator::evaluate(const BezierCurve& curve,
             report.results.push_back(result);
         }
         if (profile.road_edge_clearance > 0.0) {
-            // 连接点位置由输入固定、端点切向被 G1 锁定在车道朝向上：连接点自身就落在净距
-            // 之内时（corpus 里 110000741-u 出口连接点距 RoadEdge 仅 0.9521m，要求 1.0m），
-            // 端点邻域的亏欠不可能由曲线形状消除。逐点判据见 road_edge_clearance.h。
+            // 先以固定的首尾连接点距离确定整条曲线的阈值，再按同一阈值检查所有非端点位置。
             const RoadEdgeClearanceMeasure measure =
                 measureCurveRoadEdgeClearanceForAudit(
                     curve, context.view.input().boundaries, Boundary::Type::RoadEdge,
@@ -120,23 +112,29 @@ ConstraintReport ConstraintEvaluator::evaluate(const BezierCurve& curve,
                     kConnectionPointTolerance);
             const double deficit = roadEdgeClearanceDeficit(
                 measure, profile.road_edge_clearance);
-            const bool forced = roadEdgeClearanceForcedByEndpoint(
-                measure, profile.road_edge_clearance);
-            if (deficit > kRoadEdgeClearanceRoundingTol || forced) {
+            if (deficit > kRoadEdgeClearanceRoundingTol) {
                 ConstraintResult result;
                 result.id = "physical.road_edge_clearance";
                 result.severity = ConstraintSeverity::Hard;
-                result.state = forced ? ConstraintState::Exempt
-                                      : ConstraintState::Violated;
-                result.violation = forced ? 0.0 : deficit;
-                result.locations.push_back(
-                    forced ? measure.location : measure.deficit_location);
-                result.reason = forced
-                    ? "road-edge clearance deficit forced by connection point"
-                    : "curve violates non-endpoint road-edge clearance";
+                result.state = ConstraintState::Violated;
+                result.violation = deficit;
+                result.locations.push_back(measure.deficit_location);
+                result.reason = "curve violates non-endpoint road-edge clearance";
                 report.results.push_back(result);
             }
         }
+    }
+
+    // 输入审计即使未经过生成器的会话副本，也必须检查真实进出车道横断面。
+    if (profile.check_boundary && !context.lane_mouths.empty() &&
+        curveBoundarySafety(curve, context.lane_mouths, Vec2d::Zero(),
+            std::max(128, profile.samples * 2), kConnectionPointTolerance).intersects) {
+        ConstraintResult result;
+        result.id = "physical.lane_mouth";
+        result.severity = ConstraintSeverity::Hard;
+        result.state = ConstraintState::Violated;
+        result.reason = "curve crosses an approach lane mouth away from its connection endpoints";
+        report.results.push_back(result);
     }
 
     if (profile.check_curvature && curve.maxCurvature(profile.samples) > profile.max_curvature) {
@@ -190,6 +188,31 @@ ConstraintReport ConstraintEvaluator::evaluate(const BezierCurve& curve,
         return report;
     }
     report = evaluate(curve, *context.scene, context.profile);
+    if (context.profile.check_g1 && context.connectivity && !curve.empty()) {
+        // 段间G1由公共几何审计负责；这里同时固定真实连接点和车道端部
+        // 切向，避免一条平滑曲线因整体错位或端部方向错误仍被判为合格。
+        const bool uturn = isGeometricUTurnByTurnType(context.connectivity->turn_type,
+            context.entry.second, context.exit.second);
+        const double minimum_cosine = uturn ? 0.98 : 0.999;
+        ConstraintResult endpoint;
+        endpoint.id = "geometry.endpoints";
+        endpoint.severity = ConstraintSeverity::Hard;
+        endpoint.state = ConstraintState::Violated;
+        endpoint.reason = "curve endpoints do not match lane connection points";
+        if ((curve.startPt() - context.entry.first).norm() > 1e-6 ||
+            (curve.endPt() - context.exit.first).norm() > 1e-6)
+            report.results.push_back(endpoint);
+        const auto aligned = [&](const Vec2d& tangent, const Vec2d& lane_tangent) {
+            return tangent.norm() > 1e-8 && lane_tangent.norm() > 1e-8 &&
+                tangent.normalized().dot(lane_tangent.normalized()) > minimum_cosine;
+        };
+        if (!aligned(curve.startTan(), context.entry.second) ||
+            !aligned(curve.endTan(), context.exit.second)) {
+            endpoint.id = "shape.endpoint_g1";
+            endpoint.reason = "curve endpoint tangents do not match lane frames";
+            report.results.push_back(endpoint);
+        }
+    }
     if (context.profile.check_ordinary_shape)
         report.results.push_back(evaluateOrdinaryShape(curve, context, state));
     if (context.profile.check_uturn_shape)

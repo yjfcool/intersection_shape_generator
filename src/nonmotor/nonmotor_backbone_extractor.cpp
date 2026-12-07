@@ -2,12 +2,17 @@
 #include "io/iodata_shapefile.h"
 #include "utils.h"
 #include "utils/clipper.hpp"
+#include "nonmotor_utils.h"
+#include "toolkits/toolkits.h"
+#include "generator/connectivity_generator.h"
+#include "optimizer/sdf_field.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -323,6 +328,7 @@ const Polygon2d* backboneObjectSurface(const Primitive& spine,
 
 // 道路边缘图、精确外扩面裁剪和有界补连，独立于原骨干提取规则。
 #include "nonmotor_road_gap.inc"
+#include "nonmotor_straight_gap.inc"
 
 /// 从两个最近的主环端点沿各自骨干方向求延长交点；短 Gap 可双向延长。
 /// 默认仅接受端点向外的射线交点，允许反向时接受两条无限直线交点；平行或退化时失败。
@@ -668,14 +674,14 @@ SpineGeometry crosswalkSpine(
         const std::vector<LineHit> hits = linePolygonHits(
             crosswalk.geometry, lane.point, lane.direction);
         if (hits.size() < 2) continue;
-        valid_lane_samples.push_back(lane);
+        valid_lane_samples.emplace_back(lane);
         const Vec2d midpoint = 0.5 * (hits.front().point.xy() + hits.back().point.xy());
         bool duplicate = false;
         for (const Vec2d& existing : midpoints)
             duplicate = duplicate || dist(existing, midpoint) < 1e-5;
         if (!duplicate) {
-            midpoints.push_back(midpoint);
-            valid_lane_directions.push_back(lane.direction.normalized());
+            midpoints.emplace_back(midpoint);
+            valid_lane_directions.emplace_back(lane.direction.normalized());
         }
     }
 
@@ -867,19 +873,284 @@ NonMotorBackboneExtractor::NonMotorBackboneExtractor(std::string out_dir,
 NonMotorBackboneExtractor::~NonMotorBackboneExtractor() {
     if (fs_wkt_.is_open()) fs_wkt_.close();
 }
-NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) const {
+
+/// 判断组口向路口内的有限车道射线是否穿过真实横道；远端对向横道不作为本组横道。
+/// 横道须横穿车道方向（骨干与车道夹角至少60度），不能把附近纵向/转角横道误归属。
+bool groupHasCrosswalk(const LaneGroup& group, const IntersectionInput& input) {
+    std::set<LaneId> seen;
+    for (const auto& id:group.lanes) {
+        if (!seen.insert(id).second) continue;
+        const auto* lane=input.findLane(id);
+        if (!lane || lane->geometry.points.size()<2) continue;
+        const auto frame=group.role==GroupRole::Entry ? input.entryPtDir(id) : input.exitPtDir(id);
+        if (frame.second.norm()<1e-8) continue;
+        const Vec2d inward=(group.role==GroupRole::Entry ? frame.second : -frame.second).normalized();
+        for (const auto& cw:input.crosswalks) {
+            if (cw.geometry.outer.size()<3) continue;
+            const auto hits=linePolygonHits(cw.geometry,frame.first,inward);
+            if (hits.size()<2 || hits.back().station< -kPointTolerance ||
+                hits.front().station>kLaneSearchRadius) continue;
+            const auto spine=crosswalkSpine(cw,input);
+            const Vec2d across=spine.last.xy()-spine.first.xy();
+            if (across.norm()>1e-8 && std::abs(across.normalized().dot(inward))<=0.5) return true;
+        }
+    }
+    return false;
+}
+
+/// 组口几何保持未偏移范围，便于同时检查掉头两组之间的道路边缘后再生成骨干。
+struct GroupFallbackMouth {
+    const LaneGroup* group;
+    Vec3d first,last;
+    Vec2d direction,inward;
+    double offset=kGroupFallbackInwardOffset;
+    bool missing_crosswalk=true;
+    bool bounded_offset=true;
+
+    GroupFallbackMouth(const LaneGroup* g,const Vec3d& a,const Vec3d& b,const Vec2d& d,
+                       const Vec2d& n,bool missing)
+        :group(g),first(a),last(b),direction(d),inward(n),missing_crosswalk(missing) {}
+};
+
+/// 两组最邻近端点之间，若名义骨干连接距道路边缘不足偏移余量，则沿该局部连续道路
+/// 求法向前沿包络。只在两端横向范围及有限深度内遍历，不能被对面道路或无限支撑线推远。
+/// 包络加道路Gap内偏移余量给出不切过该道路的最小平行前沿；已有真实横道不移动。
+void adjustUTurnGroupOffsets(GroupFallbackMouth& first, GroupFallbackMouth& second,
+    const RoadGapNetwork& roads, const NonMotorGapOptions& options) {
+    if (first.inward.dot(second.inward)<std::cos(kDirectionTolerance)) return;
+    Vec3d a=first.first,b=second.first;
+    double nearest=std::numeric_limits<double>::infinity();
+    for (const auto& p:{first.first,first.last}) for (const auto& q:{second.first,second.last})
+        if (dist(p,q)<nearest) {nearest=dist(p,q);a=p;b=q;}
+    const Vec2d inward=(first.inward+second.inward).normalized(),across(-inward.y(),inward.x());
+    const double low=std::min(a.xy().dot(across),b.xy().dot(across));
+    const double high=std::max(a.xy().dot(across),b.xy().dot(across));
+    if (high-low<1e-6) return;
+    const Vec2d origin=0.5*(a.xy()+b.xy());
+    const double radius=std::max(kLaneSearchRadius,options.search_radius);
+    const double margin=std::max(0.0,options.inward_offset)+1e-4;
+    std::vector<RoadGapNetwork::Segment> local;
+    // 对真实有限段做横向/纵向矩形裁剪；保留插值高程，跨层不建立连通。
+    for (const auto& segment:roads.segments) {
+        double lo=0,hi=1;
+        const auto clip=[&](double start,double end,double min,double max) {
+            if (std::abs(end-start)<1e-12) return start>=min-1e-8 && start<=max+1e-8;
+            double x=(min-start)/(end-start),y=(max-start)/(end-start);
+            if (x>y) std::swap(x,y);
+            lo=std::max(lo,x);hi=std::min(hi,y);return lo<=hi+1e-9;
+        };
+        if (!clip(segment.a.xy().dot(across),segment.b.xy().dot(across),low,high) ||
+            !clip((segment.a.xy()-origin).dot(inward),(segment.b.xy()-origin).dot(inward),
+                  -kGroupFallbackInwardOffset,radius)) continue;
+        local.push_back({segment.a+lo*(segment.b-segment.a),segment.a+hi*(segment.b-segment.a)});
+    }
+    // 始终以名义2m连接识别阻断分量；多个掉头共用组时以max合并，避免受连接输入顺序影响。
+    const Vec3d from=a+Vec3d(first.inward*kGroupFallbackInwardOffset,0);
+    const Vec3d to=b+Vec3d(second.inward*kGroupFallbackInwardOffset,0);
+    std::vector<bool> selected(local.size(),false);
+    std::vector<size_t> pending;
+    for (size_t i=0;i<local.size();++i) {
+        const auto& s=local[i];
+        std::vector<double> hits;
+        roadGapCuts(from,to,s.a,s.b,hits);
+        const bool crossing=!hits.empty();
+        const double distance=std::min({pointToSegment(from,s.a,s.b).first,pointToSegment(to,s.a,s.b).first,
+            pointToSegment(s.a,from,to).first,pointToSegment(s.b,from,to).first});
+        if (crossing || distance<margin) {selected[i]=true;pending.push_back(i);}
+    }
+    for (size_t cursor=0;cursor<pending.size();++cursor) {
+        const auto s=local[pending[cursor]];
+        for (size_t j=0;j<local.size();++j) if (!selected[j]) {
+            bool connected=false;
+            for (const auto& p:{s.a,s.b}) for (const auto& q:{local[j].a,local[j].b})
+                if ((p.xy()-q.xy()).norm()<1e-6 && std::abs(p.z()-q.z())<0.1) connected=true;
+            if (connected) {selected[j]=true;pending.push_back(j);}
+        }
+    }
+    // 道路仍穿出有界窗口时不能把裁剪端点误当道路尽头，保留失败而不伪造最小安全偏移。
+    for (const auto index:pending) for (const auto& p:{local[index].a,local[index].b})
+        if ((p.xy()-origin).dot(inward)>=radius-1e-6) {
+            if (first.missing_crosswalk) first.bounded_offset=false;
+            if (second.missing_crosswalk) second.bounded_offset=false;
+            return;
+        }
+    for (auto* mouth:{&first,&second}) if (mouth->missing_crosswalk)
+        for (const auto index:pending) for (const auto& p:{local[index].a,local[index].b})
+            mouth->offset=std::max(mouth->offset,(p.xy()-mouth->first.xy()).dot(mouth->inward)+margin);
+}
+
+/// 无任何横道时补全部组；混合场景只补非机动掉头关联且缺少真实横道的组。
+/// 边线/车道按ID去重，近端由到组路口端点均值的距离选择，不依赖边线点序、
+/// lineOrder是否缺失或全局坐标原点；两侧取组行驶方向的横向投影极值。
+/// 默认沿法向向进入方向/退出反方向平移2m，掉头组间道路前沿更深时增加到安全偏移，保持原始Z。
+/// 以原组口到内移骨干之间的扫掠面供既有RoadEdge外扩裁剪/安全岛邻接复用，不是实际通行面，
+/// 不写入调用方input，也不参与机动车横道约束或非机动来源面宽度限制。
+std::vector<std::pair<Crosswalk, SpineGeometry>> groupFallbackSpines(
+    const IntersectionInput& input, const NonMotorGapOptions& options, std::vector<std::string>& diagnostics) {
+    std::vector<std::pair<Crosswalk, SpineGeometry>> result;
+    std::set<LaneGroupId> uturn_groups;
+    const auto nonmotor=ConnectivityMotorLogicFilter(input,false);
+    for (const auto& c:nonmotor.connectivities)
+        if (c.motor_lane==MotorLaneType::NonMotorLane &&
+            (c.turn_type==ConnTurnType::UTurnLeft || c.turn_type==ConnTurnType::UTurnRight)) {
+            uturn_groups.insert(c.enterGroupId);uturn_groups.insert(c.exitGroupId);
+        }
+    std::vector<GroupFallbackMouth> mouths;
+    std::set<LaneGroupId> visited_groups;
+    for (const auto& group : input.lane_groups) {
+        if (!visited_groups.insert(group.id).second) continue;
+        if (!input.crosswalks.empty() && !uturn_groups.count(group.id)) continue;
+        const bool missing=input.crosswalks.empty() || !groupHasCrosswalk(group,input);
+        Vec2d mouth = Vec2d::Zero(), direction = Vec2d::Zero();
+        std::set<LaneId> visited_lanes;
+        std::set<LaneEdgeId> edge_ids(group.boundaries.begin(), group.boundaries.end());
+        for (const auto& edge : input.lane_edges)
+            if (edge.groupId == group.id) edge_ids.insert(edge.id);
+        std::size_t count = 0;
+        for (const auto& lane_id : group.lanes) {
+            if (!visited_lanes.insert(lane_id).second) continue;
+            const auto* lane = input.findLane(lane_id);
+            if (!lane || lane->geometry.points.size() < 2) continue;
+            const auto frame = group.role == GroupRole::Entry
+                ? input.entryPtDir(lane_id) : input.exitPtDir(lane_id);
+            if (!frame.first.allFinite() || !frame.second.allFinite() ||
+                frame.second.norm() < 1e-8) continue;
+            mouth += frame.first;
+            direction += frame.second.normalized();
+            ++count;
+            edge_ids.insert(lane->left_edge_id);
+            edge_ids.insert(lane->right_edge_id);
+        }
+        if (!count || direction.norm() < 1e-8) {
+            if (missing) diagnostics.push_back("group fallback spine unavailable: " + group.id + " (no lane direction)");
+            continue;
+        }
+        mouth /= static_cast<double>(count);
+        direction.normalize();
+        const Vec2d lateral(-direction.y(), direction.x());
+        Vec3d first, last;
+        double low = std::numeric_limits<double>::infinity();
+        double high = -std::numeric_limits<double>::infinity();
+        for (const auto& edge_id : edge_ids) {
+            if (edge_id.empty()) continue;
+            const auto* edge = input.findEdge(edge_id);
+            if (!edge || edge->geometry.points.size() < 2) continue;
+            const auto& a = edge->geometry.points.front();
+            const auto& b = edge->geometry.points.back();
+            if (!a.xy().allFinite() || !b.xy().allFinite() ||
+                !std::isfinite(a.z()) || !std::isfinite(b.z()) ||
+                (a.xy() - b.xy()).norm() < 1e-8) continue;
+            const Vec3d point = (a.xy() - mouth).squaredNorm() <= (b.xy() - mouth).squaredNorm() ? a : b;
+            const double station = (point.xy() - mouth).dot(lateral);
+            if (station < low) { low = station; first = point; }
+            if (station > high) { high = station; last = point; }
+        }
+        if (!std::isfinite(low) || high - low < 1e-6) {
+            if (missing) diagnostics.push_back("group fallback spine unavailable: " + group.id + " (missing outer edges)");
+            continue;
+        }
+        const Vec2d across = (last.xy() - first.xy()).normalized();
+        Vec2d inward(-across.y(), across.x());
+        const Vec2d into_intersection = group.role == GroupRole::Entry ? direction : -direction;
+        if (inward.dot(into_intersection) < 0.0) inward = -inward;
+        if (inward.dot(into_intersection) <= 1e-6) {
+            if (missing) diagnostics.push_back("group fallback spine unavailable: " + group.id + " (degenerate mouth)");
+            continue;
+        }
+        mouths.emplace_back(&group,first,last,direction,inward,missing);
+    }
+    if (!uturn_groups.empty() &&
+        std::any_of(mouths.begin(),mouths.end(),[](const GroupFallbackMouth& m){return m.missing_crosswalk;})) {
+        const RoadGapNetwork roads(input);
+        for (const auto& c:nonmotor.connectivities) {
+            if (c.motor_lane!=MotorLaneType::NonMotorLane ||
+                (c.turn_type!=ConnTurnType::UTurnLeft && c.turn_type!=ConnTurnType::UTurnRight)) continue;
+            const auto entry=std::find_if(mouths.begin(),mouths.end(),[&](const GroupFallbackMouth& m){return m.group->id==c.enterGroupId;});
+            const auto exit=std::find_if(mouths.begin(),mouths.end(),[&](const GroupFallbackMouth& m){return m.group->id==c.exitGroupId;});
+            if (entry!=mouths.end() && exit!=mouths.end() && entry!=exit &&
+                (entry->missing_crosswalk || exit->missing_crosswalk)) adjustUTurnGroupOffsets(*entry,*exit,roads,options);
+        }
+    }
+    for (const auto& mouth:mouths) {
+        if (!mouth.missing_crosswalk) continue;
+        if (!mouth.bounded_offset) {
+            diagnostics.push_back("group fallback spine unavailable: "+mouth.group->id+" (road front exceeds offset search radius)");
+            continue;
+        }
+        auto first=mouth.first,last=mouth.last;
+        const auto& direction=mouth.direction;
+        const auto& group=*mouth.group;
+        const Vec3d displacement(mouth.inward*mouth.offset,0.0);
+        first+=displacement;last+=displacement;
+        orientByGroupDirection(first, last, direction, group.role);
+        SpineGeometry spine;
+        spine.first = first; spine.last = last;
+        spine.group_direction = direction; spine.group_role = group.role;
+        spine.has_group_direction = true;
+        Crosswalk source;
+        source.id = "group_" + group.id;
+        // 搜索来源必须覆盖真实组口：只围绕内移线建微宽面，会漏掉组口外侧的转角RoadEdge。
+        // 该扫掠面只用于提取器搜索，骨干位于道路避让后确定的平行线上。
+        source.geometry.outer = {first - displacement, last - displacement, last, first};
+        result.emplace_back(std::move(source), spine);
+    }
+    return result;
+}
+
+NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& original_input) const {
+    const auto input=InputNormalizer(original_input);
+    const bool has_straight=std::any_of(input.connectivities.begin(),input.connectivities.end(),
+        [&](const Connectivity& c) {return usesMotorStraightBackboneGap(c,input);});
+    if (!has_straight || gap_options_.search_radius<=0) return run(original_input,{});
+    // 独立骨干工具也使用真实机动生成结果；顶层显式传入已生成曲线时不重复执行。
+    auto motor=InputNormalizer(ConnectivityMotorLogicFilter(input,true));
+    SDFField sdf;
+    if (!motor.obstacles.empty()) {
+        auto roi=motor.area.geometry.bbox();
+        if (motor.area.geometry.outer.empty()) {
+            for (const auto& lane:motor.lanes) for (const auto& point:lane.geometry.points) roi.expand(point);
+            roi.min_pt-=Vec2d(20,20);roi.max_pt+=Vec2d(20,20);
+        }
+        sdf.build(roi,motor.obstacles,0.2,obstacleAvoidanceClearanceForMode(motor.mode));
+    }
+    auto curves=ConnectivityGenerator().generate(motor,sdf);
+    ElevationInterpolator(curves,motor);
+    return run(input,curves);
+}
+
+NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_input,
+    const std::vector<ConnectivityCurve>& motor_curves) const {
+    // 局部掉头组选择需要完整组引用；补齐副本，不改变调用方原始数据。
+    const auto original_input=InputNormalizer(raw_input);
+    if (fs_wkt_.is_open()) fs_wkt_.close();
+    fs_wkt_.clear();
     fs_wkt_.open(out_dir_ + "/nonmotor_backbone.csv");
 
     NonMotorBackbone bb;
+    const auto straight_sources=gap_options_.search_radius>0
+        ? straightGapSources(original_input,motor_curves,bb.diagnostics) : std::vector<StraightGapSource>{};
+    // 全无横道补全部组；混合场景仅补非机动掉头缺横道的组。扫掠面只用于提取器内部，
+    // 原始输入及后续挂接/机动横道语义保持真实数据。
+    const auto fallback = groupFallbackSpines(original_input,gap_options_,bb.diagnostics);
+    std::unique_ptr<IntersectionInput> fallback_input;
+    if (!fallback.empty()) {
+        fallback_input.reset(new IntersectionInput(original_input));
+        for (const auto& item : fallback) fallback_input->crosswalks.push_back(item.first);
+    }
+    const auto& input = fallback_input ? *fallback_input : original_input;
     bb.id = input.id.empty() ? "nonmotor_backbone" : input.id + "_nonmotor";
 
     std::vector<Primitive> primitives;
     /// 获取人行横道骨干线
     for (const Crosswalk& crosswalk : input.crosswalks) {
         if (crosswalk.geometry.outer.size() < 3) continue;
-        const SpineGeometry spine = crosswalkSpine(crosswalk, input);
+        const auto virtual_spine = std::find_if(fallback.begin(), fallback.end(),
+            [&](const std::pair<Crosswalk, SpineGeometry>& item) { return item.first.id == crosswalk.id; });
+        const SpineGeometry spine = virtual_spine == fallback.end()
+            ? crosswalkSpine(crosswalk, input) : virtual_spine->second;
         if (dist(spine.first, spine.last) <= kPointTolerance) continue;
-        logSpineWkt("人行横道骨干线", crosswalk.id, spine.first, spine.last);
+        logSpineWkt(virtual_spine == fallback.end() ? "人行横道骨干线" : "无横道组骨干线",
+                    crosswalk.id, spine.first, spine.last);
         primitives.push_back({"cw_" + crosswalk.id + "_spine", crosswalk.id,
                               NonMotorBackboneEdgeType::CrosswalkSpine,
                               spine.first, spine.last, true, true,
@@ -1195,6 +1466,29 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
     std::vector<GapConnection> isolated_gaps;
     // 道路边缘优先于原3米Gap；只移动断头端点，避免改变共享节点上其他骨干的方向。
     const RoadGapNetwork road_network(input);
+    // 真实横道沿用完整骨干空间验收；组骨干包含组内边线的既有交叉，只验新增空间。
+    // 两种场景都检查完整连接自交，不允许Gap/延长段引入新的穿障、越界或骨干交叉。
+    const auto validated_road_parts = [&](const std::vector<Vec3d>& points,
+        const Primitive& first, bool first_start, const Primitive& second, bool second_start) {
+        std::vector<Vec3d> whole{first_start ? first.last : first.first};
+        whole.insert(whole.end(),points.begin(),points.end());
+        whole.push_back(second_start ? second.last : second.first);
+        std::vector<std::vector<Vec3d>> parts;
+        if (points.size() < 2 || !simpleRoadGapPath(whole)) return parts;
+        const bool first_virtual=first.source_id.find("group_")==0;
+        const bool second_virtual=second.source_id.find("group_")==0;
+        if (!first_virtual && !second_virtual) parts={whole};
+        else {
+            parts=changedRoadGapParts(points,first,first_start,second,second_start);
+            // 混合场景中真实横道的完整有效范围仍须验收；仅虚拟组旧范围沿用原有例外。
+            if (!first_virtual) parts.push_back({first_start?first.last:first.first,points.front()});
+            if (!second_virtual) parts.push_back({points.back(),second_start?second.last:second.first});
+        }
+        const std::vector<Vec3d> contacts{first.first,first.last,second.first,second.last};
+        for (const auto& part : parts)
+            if (!safeRoadGapPath(part,input,contacts)) return std::vector<std::vector<Vec3d>>{};
+        return parts;
+    };
     Vec2d gap_center = Vec2d::Zero();
     if (!input.area.geometry.outer.empty()) gap_center = polygonCenter(input.area.geometry).xy();
     else {
@@ -1222,8 +1516,65 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
         return nearest;
     };
     std::vector<bool> road_joined(node_points.size(), false);
+    std::vector<bool> straight_reserved(node_points.size(),false);
+    // 外围直行优先于RoadEdge偏移：逐来源寻找两个真实骨干交点，完整保留机动生成形态。
+    // 与道路候选共用空间/自交/其它骨干门禁，只有成功接入后才占用两个断头端点。
+    for (const auto& source:straight_sources) {
+        bool attached=false;
+        struct Candidate {size_t from,to; double movement; std::vector<Vec3d> points;};
+        std::vector<Candidate> candidates;
+        for (size_t from=0;from<node_points.size();++from) {
+            if (incident_spines[from]!=1 || road_joined[from] || gap_options_.search_radius<=0) continue;
+            const auto a=endpoint_owners[from].front();
+            for (size_t to=from+1;to<node_points.size();++to) {
+                if (incident_spines[to]!=1 || road_joined[to]) continue;
+                const auto b=endpoint_owners[to].front();
+                if (a.primitive_index==b.primitive_index) continue;
+                if (reservedStraightPair(source,primitives[a.primitive_index],a.is_first,
+                    primitives[b.primitive_index],b.is_first))
+                    straight_reserved[from]=straight_reserved[to]=true;
+                auto points=clippedStraightGap(source,primitives[a.primitive_index],a.is_first,
+                    primitives[b.primitive_index],b.is_first,gap_options_.endpoint_adjustment);
+                if (points.empty()) continue;
+                const double movement=dist(points.front(),node_points[from])+dist(points.back(),node_points[to]);
+                candidates.push_back({from,to,movement,std::move(points)});
+            }
+        }
+        std::sort(candidates.begin(),candidates.end(),[](const Candidate& a,const Candidate& b) {
+            if (a.movement!=b.movement) return a.movement<b.movement;
+            return std::make_pair(a.from,a.to)<std::make_pair(b.from,b.to);
+        });
+        for (const auto& candidate:candidates) {
+            const auto a=endpoint_owners[candidate.from].front(), b=endpoint_owners[candidate.to].front();
+            auto& first=primitives[a.primitive_index]; auto& second=primitives[b.primitive_index];
+            const auto checked=validated_road_parts(candidate.points,first,a.is_first,second,b.is_first);
+            if (checked.empty()) continue;
+            bool crosses=false;
+            for (const auto& part:checked) {
+                for (size_t i=0;i<primitives.size();++i)
+                    if (i!=a.primitive_index && i!=b.primitive_index &&
+                        roadGapCrossesOther(part,{primitives[i].first,primitives[i].last})) crosses=true;
+                for (const auto& gap:isolated_gaps) if (roadGapCrossesOther(part,gap.points)) crosses=true;
+            }
+            if (crosses) continue;
+            node_points[candidate.from]=candidate.points.front(); node_points[candidate.to]=candidate.points.back();
+            (a.is_first?first.first:first.last)=candidate.points.front();
+            (b.is_first?second.first:second.last)=candidate.points.back();
+            GapConnection gap(candidate.from,candidate.to,"gap_straight_"+source.connection->id);
+            gap.points=candidate.points;
+            if (a.is_first) {std::swap(gap.from_node,gap.to_node);std::reverse(gap.points.begin(),gap.points.end());}
+            isolated_gaps.push_back(gap);
+            bb.straight_gap_sources.push_back(*source.curve);
+            road_joined[candidate.from]=road_joined[candidate.to]=true;
+            spine_neighbors[candidate.from].push_back(candidate.to);
+            spine_neighbors[candidate.to].push_back(candidate.from);
+            attached=true;
+            break;
+        }
+        if (!attached && source.curve) bb.diagnostics.push_back("straight backbone gap rejected: "+source.connection->id);
+    }
     for (size_t node = 0; node < node_points.size() && !road_network.segments.empty(); ++node) {
-        if (incident_spines[node] != 1 || road_joined[node] || gap_options_.search_radius <= 0) continue;
+        if (incident_spines[node] != 1 || road_joined[node] || straight_reserved[node] || gap_options_.search_radius <= 0) continue;
         const auto owner = endpoint_owners[node].front();
         struct RoadCandidate { double distance; size_t node; bool road_supported; };
         std::vector<RoadCandidate> candidates;
@@ -1249,7 +1600,7 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
             const size_t other = candidate.node;
             // 最近骨干不可移动/不可沿RoadEdge连接时回退原规则，不越过它劫持更远端点。
             if (!candidate.road_supported && candidate.distance > nearest_endpoint + kPointTolerance) break;
-            if (incident_spines[other] != 1 || road_joined[other]) continue;
+            if (incident_spines[other] != 1 || road_joined[other] || straight_reserved[other]) continue;
             const auto other_owner = endpoint_owners[other].front();
             double other_nearest = candidate.distance;
             for (size_t nearby = 0; nearby < node_points.size(); ++nearby) {
@@ -1263,46 +1614,45 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
             if (connectedWithinSearchRadius(opposite, other, node_points[node])) continue;
             Primitive& first = primitives[owner.primitive_index];
             Primitive& second = primitives[other_owner.primitive_index];
-            auto points = road_network.path(node_points[node], node_points[other],
-                expanded_surfaces[owner.primitive_index], expanded_surfaces[other_owner.primitive_index],
-                road_edge_radius);
-            // 偏移后道路线端点和骨干支撑线交点各承担一份法向偏移；公共点允许的
-            // 延长量相应增加两份 inward_offset。只有超出普通Gap范围的长道路连接
-            // 才启用这项道路延长余量，普通候选仍严格服从显式endpoint_adjustment。
-            NonMotorGapOptions road_options = gap_options_;
-            if (candidate.distance > gap_options_.search_radius + kPointTolerance)
-                road_options.endpoint_adjustment += 2.0 * gap_options_.inward_offset;
-            if (!shiftedRoadGap(points, gap_center, first, owner.is_first, second, other_owner.is_first, road_options)) continue;
-            // 改端点后的原骨干与新增Gap联合验收，禁止穿障、越界或自交。
-            std::vector<Vec3d> whole{owner.is_first ? first.last : first.first};
-            whole.insert(whole.end(), points.begin(), points.end());
-            whole.push_back(other_owner.is_first ? second.last : second.first);
-            // 骨干端点与道路边缘的既有公共接触均合法；新增Gap只能禁止其它
-            // 位置的Boundary穿越，不能因检查完整骨干而误拒绝端点接触。
-            const std::vector<Vec3d> allowed_contacts{
-                first.first, first.last, second.first, second.last};
-            if (!safeRoadGapPath(whole, input, allowed_contacts)) continue;
-            bool crosses_other = false;
-            for (size_t i = 0; i < primitives.size(); ++i) {
-                if (i == owner.primitive_index || i == other_owner.primitive_index) continue;
-                if (roadGapCrossesOther(whole, {primitives[i].first, primitives[i].last})) crosses_other = true;
+            // 原最短桥段失败才补一次端点投影锚点路径；不改变已合法道路的既有范围。
+            for (bool anchor_endpoints : {false,true}) {
+                auto points = road_network.path(node_points[node], node_points[other],
+                    expanded_surfaces[owner.primitive_index], expanded_surfaces[other_owner.primitive_index],
+                    road_edge_radius,anchor_endpoints);
+                // 偏移后道路线端点和骨干支撑线交点各承担一份法向偏移；公共点允许的
+                // 延长量相应增加两份 inward_offset。只有超出普通Gap范围的长道路连接
+                // 才启用这项道路延长余量，普通候选仍严格服从显式endpoint_adjustment。
+                NonMotorGapOptions road_options = gap_options_;
+                if (candidate.distance > gap_options_.search_radius + kPointTolerance)
+                    road_options.endpoint_adjustment += 2.0 * gap_options_.inward_offset;
+                if (!shiftedRoadGap(points, gap_center, first, owner.is_first, second, other_owner.is_first, road_options)) continue;
+                const auto checked_parts = validated_road_parts(points,first,owner.is_first,second,other_owner.is_first);
+                if (checked_parts.empty()) continue;
+                bool crosses_other = false;
+                for (const auto& part : checked_parts) {
+                    for (size_t i = 0; i < primitives.size(); ++i) {
+                        if (i == owner.primitive_index || i == other_owner.primitive_index) continue;
+                        if (roadGapCrossesOther(part, {primitives[i].first, primitives[i].last})) crosses_other = true;
+                    }
+                    for (const auto& gap : isolated_gaps)
+                        if (roadGapCrossesOther(part, gap.points)) crosses_other = true;
+                }
+                if (crosses_other) continue;
+                node_points[node] = points.front(); node_points[other] = points.back();
+                (owner.is_first ? first.first : first.last) = points.front();
+                (other_owner.is_first ? second.first : second.last) = points.back();
+                GapConnection gap(node, other, "gap_road_" + std::to_string(isolated_gaps.size()));
+                gap.points = points;
+                if (owner.is_first) {
+                    std::swap(gap.from_node, gap.to_node);
+                    std::reverse(gap.points.begin(), gap.points.end());
+                }
+                isolated_gaps.push_back(gap);
+                road_joined[node] = road_joined[other] = true;
+                spine_neighbors[node].push_back(other); spine_neighbors[other].push_back(node);
+                break;
             }
-            for (const auto& gap : isolated_gaps)
-                if (roadGapCrossesOther(whole, gap.points)) crosses_other = true;
-            if (crosses_other) continue;
-            node_points[node] = points.front(); node_points[other] = points.back();
-            (owner.is_first ? first.first : first.last) = points.front();
-            (other_owner.is_first ? second.first : second.last) = points.back();
-            GapConnection gap(node, other, "gap_road_" + std::to_string(isolated_gaps.size()));
-            gap.points = points;
-            if (owner.is_first) {
-                std::swap(gap.from_node, gap.to_node);
-                std::reverse(gap.points.begin(), gap.points.end());
-            }
-            isolated_gaps.push_back(gap);
-            road_joined[node] = road_joined[other] = true;
-            spine_neighbors[node].push_back(other); spine_neighbors[other].push_back(node);
-            break;
+            if (road_joined[node]) break;
         }
     }
     std::set<std::pair<size_t, size_t>> processed_pairs;
@@ -1312,6 +1662,7 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
     std::set<size_t> unresolved_isolated_nodes;
     for (size_t isolated_node = 0; isolated_node < node_points.size(); ++isolated_node) {
         if (incident_spines[isolated_node] != 1 || processed_isolated[isolated_node]) continue;
+        if (straight_reserved[isolated_node]) {unresolved_isolated_nodes.insert(isolated_node);continue;}
         const TerminalEndpointOwner isolated_owner = endpoint_owners[isolated_node].front();
         const Primitive& isolated_spine = primitives[isolated_owner.primitive_index];
         const Vec3d& isolated_point = isolated_owner.is_first
@@ -1328,7 +1679,7 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
                 static_cast<size_t>(std::stoul(primitive_to[candidate_spine_index].substr(1)))};
             for (int endpoint = 0; endpoint < 2; ++endpoint) {
                 const size_t candidate_node = candidate_nodes[endpoint];
-                if (candidate_node == isolated_node || road_joined[candidate_node]) continue;
+                if (candidate_node == isolated_node || road_joined[candidate_node] || straight_reserved[candidate_node]) continue;
                 const Primitive& candidate_spine = primitives[candidate_spine_index];
                 const Vec3d& candidate_point = endpoint == 0
                                                    ? candidate_spine.first : candidate_spine.last;
@@ -1662,17 +2013,18 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
     std::vector<std::string> ordered_ring_nodes;
     std::set<std::pair<size_t, size_t>> perimeter_gap_pairs;
     std::vector<bool> ring_spine_written(primitives.size(), false);
-    // 大环补 Gap 前建立骨干线邻接表。检查某个相邻端点对时屏蔽“下一条骨干线”本身，
-    // 只有存在其他骨干线组成的替代路径才跳过 Gap；这样不会误删两条骨干线首尾相接时
-    // 用于闭环的必要 Gap，同时可过滤通过安全岛间接连通的重复 Gap。
+    // 邻接表包含既有局部/道路Gap，并在接受新的环Gap后立即更新。
+    // 简单链两端仍允许闭合；候选若接回链中间或已有分叉，则不能制造带支路的冗余闭环。
     std::vector<std::vector<std::pair<size_t, size_t>>> ring_neighbors(node_points.size());
-    for (size_t edge_index = 0; edge_index < backbone_edges.size(); ++edge_index) {
-        const NonMotorBackboneEdge& edge = backbone_edges[edge_index];
+    const auto addRingNeighbor = [&](const NonMotorBackboneEdge& edge, size_t edge_index) {
         const size_t from = static_cast<size_t>(std::stoul(edge.from.substr(1)));
         const size_t to = static_cast<size_t>(std::stoul(edge.to.substr(1)));
         ring_neighbors[from].push_back({to, edge_index});
         ring_neighbors[to].push_back({from, edge_index});
-    }
+    };
+    size_t ring_neighbor_index = 0;
+    for (const auto& edge : backbone_edges) addRingNeighbor(edge, ring_neighbor_index++);
+    for (const auto& edge : local_gap_edges) addRingNeighbor(edge, ring_neighbor_index++);
     const auto hasAlternateRingPath = [&](size_t start, size_t target,
                                            size_t blocked_edge_index) {
         std::vector<bool> visited(node_points.size(), false);
@@ -1689,17 +2041,45 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
         }
         return false;
     };
-    bool ring_complete = true;
+    // 以实际图度数识别支路，不能使用平滑前的terminal标志：安全岛多段链也可能被暂标branch。
+    const auto closesBranchedRing = [&](size_t start, size_t target) {
+        std::vector<bool> visited(node_points.size(), false);
+        std::vector<size_t> pending{start}; visited[start] = true;
+        bool branched = ring_neighbors[start].size() > 1 || ring_neighbors[target].size() > 1;
+        for (size_t cursor = 0; cursor < pending.size(); ++cursor) {
+            const size_t node = pending[cursor];
+            branched = branched || ring_neighbors[node].size() > 2;
+            for (const auto& neighbor : ring_neighbors[node])
+                if (!visited[neighbor.first]) {
+                    visited[neighbor.first] = true;
+                    pending.push_back(neighbor.first);
+                }
+        }
+        return visited[target] && branched;
+    };
+    // Gap编号仍取逆时针位置；处理顺序按端点间距从短到长，长候选不能抢先制造多余回路。
+    std::vector<size_t> ring_gap_order;
     for (size_t i = 0; ring_spines.size() >= 2 && i < ring_spines.size(); ++i) {
+        ring_gap_order.push_back(i);
         const size_t spine_index = ring_spines[i];
-        NonMotorBackboneEdge spine_edge = backbone_edges[spine_index];
+        route_edges.push_back(backbone_edges[spine_index]);
+        ring_spine_written[spine_index] = true;
+    }
+    const auto ringGapDistance = [&](size_t position) {
+        const size_t from = static_cast<size_t>(std::stoul(primitive_to[ring_spines[position]].substr(1)));
+        const size_t to = static_cast<size_t>(std::stoul(
+            primitive_from[ring_spines[(position + 1) % ring_spines.size()]].substr(1)));
+        return dist(node_points[from], node_points[to]);
+    };
+    std::sort(ring_gap_order.begin(), ring_gap_order.end(), [&](size_t a, size_t b) {
+        const double first_distance = ringGapDistance(a), second_distance = ringGapDistance(b);
+        return first_distance != second_distance ? first_distance < second_distance : a < b;
+    });
+    bool ring_complete = true;
+    for (const size_t i : ring_gap_order) {
+        const size_t spine_index = ring_spines[i];
         const std::string entry_id = primitive_from[spine_index];
         const std::string exit_id = primitive_to[spine_index];
-        if (ordered_ring_nodes.empty() || ordered_ring_nodes.back() != entry_id)
-            ordered_ring_nodes.push_back(entry_id);
-        if (ordered_ring_nodes.back() != exit_id) ordered_ring_nodes.push_back(exit_id);
-        route_edges.push_back(spine_edge);
-        ring_spine_written[spine_index] = true;
 
         const size_t next = (i + 1) % ring_spines.size();
         const size_t exit_node = static_cast<size_t>(std::stoul(exit_id.substr(1)));
@@ -1725,19 +2105,21 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
                 ring_complete = false;
                 continue;
             }
-            if (hasAlternateRingPath(exit_node, next_entry, next_spine)) {
-                // 端点已有不依赖下一条骨干线的替代路径；不再用大环 Gap 重复连接。
-                ring_complete = false;
-                continue;
-            }
-            perimeter_gap_pairs.insert(key);
-            NonMotorBackboneEdge gap;
             const auto local_gap = std::find_if(local_gap_edges.begin(), local_gap_edges.end(),
                 [&](const NonMotorBackboneEdge& candidate) {
                     const size_t from = static_cast<size_t>(std::stoul(candidate.from.substr(1)));
                     const size_t to = static_cast<size_t>(std::stoul(candidate.to.substr(1)));
                     return std::min(from, to) == key.first && std::max(from, to) == key.second;
                 });
+            if (local_gap == local_gap_edges.end() &&
+                (hasAlternateRingPath(exit_node, next_entry, next_spine) ||
+                 closesBranchedRing(exit_node, next_entry))) {
+                // 保留简单链首尾闭合；不得连接已连通的链中间端点，或在已有支路的分量上重复补环。
+                ring_complete = false;
+                continue;
+            }
+            perimeter_gap_pairs.insert(key);
+            NonMotorBackboneEdge gap;
             gap.id = local_gap == local_gap_edges.end()
                          ? "gap_ring_" + std::to_string(i) : local_gap->id;
             gap.from = local_gap == local_gap_edges.end() ? exit_id : local_gap->from;
@@ -1749,12 +2131,9 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
                 node_points[static_cast<size_t>(std::stoul(gap.to.substr(1)))]};
             if (local_gap != local_gap_edges.end()) gap.geometry = local_gap->geometry;
             route_edges.push_back(gap);
-            if (i + 1 < ring_spines.size() && ordered_ring_nodes.back() != next_entry_id)
-                ordered_ring_nodes.push_back(next_entry_id);
+            if (local_gap == local_gap_edges.end()) addRingNeighbor(gap, ring_neighbor_index++);
         }
     }
-    if (ordered_ring_nodes.size() > 1 && ordered_ring_nodes.front() == ordered_ring_nodes.back())
-        ordered_ring_nodes.pop_back();
     if (!ring_complete) {
         // 跳过重复 Gap 后不再存在一条连续的大环，避免输出不连续的 ring_nodes/ring_edges。
         ordered_ring_nodes.clear();
@@ -1820,6 +2199,9 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
         struct RepairCandidate { double distance; size_t from, to; };
         std::vector<RepairCandidate> repairs;
         for (size_t a = 0; a < node_points.size(); ++a) for (size_t b = a + 1; b < node_points.size(); ++b) {
+            // 不可用的外围直行来源保留断路诊断，不经分量修复偷偷改回道路或直线Gap。
+            if ((a<straight_reserved.size() && straight_reserved[a] && !road_joined[a]) ||
+                (b<straight_reserved.size() && straight_reserved[b] && !road_joined[b])) continue;
             const double distance = dist(node_points[a], node_points[b]);
             const bool road_supported = road_extension_enabled &&
                 distance > gap_options_.search_radius + kPointTolerance &&
@@ -1858,36 +2240,40 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
                     second.first = route_edges[j].geometry.points.front(); second.last = route_edges[j].geometry.points.back();
                     const bool first_start = route_edges[i].from == "n" + std::to_string(from);
                     const bool second_start = route_edges[j].from == "n" + std::to_string(to);
-                    auto points = road_network.path(node_points[from], node_points[to],
-                        roadGapExpandedSurface(*first_surface, gap_options_.surface_expansion),
-                        roadGapExpandedSurface(*second_surface, gap_options_.surface_expansion), road_edge_radius);
-                    NonMotorGapOptions road_options = gap_options_;
-                    if (candidate.distance > gap_options_.search_radius + kPointTolerance)
-                        road_options.endpoint_adjustment += 2.0 * gap_options_.inward_offset;
-                    if (!shiftedRoadGap(points, gap_center, first, first_start, second, second_start, road_options)) continue;
-                    if (degree[to] > 1 && pointToSegment(points.back(), second.first, second.last).first > kPointTolerance) continue;
-                    std::vector<Vec3d> whole{first_start ? first.last : first.first};
-                    whole.insert(whole.end(), points.begin(), points.end());
-                    whole.push_back(second_start ? second.last : second.first);
-                    const std::vector<Vec3d> allowed_contacts{
-                        first.first, first.last, second.first, second.last};
-                    if (!safeRoadGapPath(whole, input, allowed_contacts)) continue;
-                    bool crosses = false;
-                    for (size_t k = 0; k < route_edges.size(); ++k) {
-                        if (k == i || k == j) continue;
-                        const auto& edge = route_edges[k];
-                        for (size_t x = 1; x < points.size(); ++x) for (size_t y = 1; y < edge.geometry.points.size(); ++y) {
-                            std::vector<double> hits;
-                            roadGapCuts(points[x - 1], points[x], edge.geometry.points[y - 1], edge.geometry.points[y], hits);
-                            for (double t : hits) {
-                                const Vec3d hit = points[x - 1] + t * (points[x] - points[x - 1]);
-                                if (dist(hit, node_points[to]) > kPointTolerance ||
-                                    (edge.from != "n" + std::to_string(to) && edge.to != "n" + std::to_string(to))) crosses = true;
+                    // 与道路优先阶段保持同一有界候选顺序，不把最短桥段失败当作道路不可用。
+                    for (bool anchor_endpoints : {false,true}) {
+                        auto points = road_network.path(node_points[from], node_points[to],
+                            roadGapExpandedSurface(*first_surface, gap_options_.surface_expansion),
+                            roadGapExpandedSurface(*second_surface, gap_options_.surface_expansion), road_edge_radius,anchor_endpoints);
+                        NonMotorGapOptions road_options = gap_options_;
+                        if (candidate.distance > gap_options_.search_radius + kPointTolerance)
+                            road_options.endpoint_adjustment += 2.0 * gap_options_.inward_offset;
+                        if (!shiftedRoadGap(points, gap_center, first, first_start, second, second_start, road_options)) continue;
+                        if (degree[to] > 1 && pointToSegment(points.back(), second.first, second.last).first > kPointTolerance) continue;
+                        const auto checked_parts = validated_road_parts(points,first,first_start,second,second_start);
+                        if (checked_parts.empty()) continue;
+                        bool crosses = false;
+                        // 组骨干的延长范围同样是新增空间；真实横道保持原来仅以Gap判其它边的语义。
+                        const auto crossing_parts = first.source_id.find("group_")==0 || second.source_id.find("group_")==0
+                            ? checked_parts : std::vector<std::vector<Vec3d>>{points};
+                        for (size_t k = 0; k < route_edges.size(); ++k) {
+                            if (k == i || k == j) continue;
+                            const auto& edge = route_edges[k];
+                            for (const auto& part : crossing_parts)
+                            for (size_t x = 1; x < part.size(); ++x) for (size_t y = 1; y < edge.geometry.points.size(); ++y) {
+                                std::vector<double> hits;
+                                roadGapCuts(part[x - 1], part[x], edge.geometry.points[y - 1], edge.geometry.points[y], hits);
+                                for (double t : hits) {
+                                    const Vec3d hit = part[x - 1] + t * (part[x] - part[x - 1]);
+                                    if (dist(hit, node_points[to]) > kPointTolerance ||
+                                        (edge.from != "n" + std::to_string(to) && edge.to != "n" + std::to_string(to))) crosses = true;
+                                }
                             }
                         }
+                        if (crosses) continue;
+                        selected = points; source_index = i; target_index = j;
+                        break;
                     }
-                    if (crosses) continue;
-                    selected = points; source_index = i; target_index = j;
                 }
             }
             if (!selected.empty()) {
@@ -2006,6 +2392,7 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& input) 
     for (size_t edge_index = 0; edge_index < route_edges.size(); ++edge_index)
         if (route_edges[edge_index].branch && !isPerimeterGap(edge_index) &&
             route_edges[edge_index].id.find("gap_road_") != 0 &&
+            route_edges[edge_index].id.find("gap_straight_") != 0 &&
             route_edges[edge_index].id.find("gap_component_") != 0) {
             has_semantic_branch = true;
             break;

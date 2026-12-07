@@ -5,8 +5,69 @@
 #include <cassert>
 #include <algorithm>
 #include <numeric>
+#include <cstdint>
+#include <cstring>
 
 namespace isg {
+
+namespace {
+// 同一候选会被形态、边界、净距和同簇审计重复按不同点数采样。缓存原有
+// 50 等参数细分及其段长，只复用纯几何结果；插值、累加顺序和弧长估算
+// 均保持原实现。精确控制点比较使原地修改、复制及槽位碰撞不会返回旧值。
+struct ArcSampleInterval { Vec2d begin, end; double length; };
+struct ArcSampleMemo {
+    std::vector<BezierSegment> key;
+    std::vector<ArcSampleInterval> intervals;
+    double length = 0.0;
+    bool valid = false;
+    bool sampled = false;
+};
+
+ArcSampleMemo& arcSampleMemo(const std::vector<BezierSegment>& segments) {
+    static thread_local std::vector<ArcSampleMemo> cache(256);
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const auto& segment : segments)
+        for (const auto& point : segment.ctrl)
+            for (int axis = 0; axis < 2; ++axis) {
+                const double value = point[axis];
+                std::uint64_t bits;
+                std::memcpy(&bits, &value, sizeof(bits));
+                hash = (hash ^ bits) * 1099511628211ULL;
+            }
+    hash ^= hash >> 29;
+    ArcSampleMemo& memo = cache[hash & (cache.size() - 1)];
+    bool equal = memo.valid && memo.key.size() == segments.size();
+    for (std::size_t s = 0; equal && s < segments.size(); ++s)
+        for (int i = 0; equal && i < 4; ++i)
+            equal = memo.key[s].ctrl[i].x() == segments[s].ctrl[i].x() &&
+                    memo.key[s].ctrl[i].y() == segments[s].ctrl[i].y();
+    if (!equal) {
+        memo.key = segments;
+        memo.length = 0.0;
+        for (const auto& segment : segments)
+            memo.length += segment.arcLength();
+        memo.intervals.clear();
+        memo.valid = true;
+        memo.sampled = false;
+    }
+    return memo;
+}
+
+void ensureArcSampleIntervals(ArcSampleMemo& memo) {
+    if (memo.sampled) return;
+    memo.intervals.reserve(memo.key.size() * 50);
+    for (const auto& segment : memo.key) {
+        Vec2d previous = segment.ctrl[0];
+        const double dt = 1.0 / 50;
+        for (int i = 1; i <= 50; ++i) {
+            const Vec2d current = segment.evaluate(i * dt);
+            memo.intervals.push_back({previous, current, (current - previous).norm()});
+            previous = current;
+        }
+    }
+    memo.sampled = true;
+}
+}  // namespace
 
 Vec2d BezierSegment::evaluate(double t) const {
     double u = 1 - t, u2 = u * u, u3 = u2 * u, t2 = t * t, t3 = t2 * t;
@@ -297,25 +358,22 @@ std::vector<Vec2d> BezierCurve::sample(int n) const {
 }
 
 double BezierCurve::arcLength() const {
-    double t = 0;
-    for (auto& s : segs)t += s.arcLength();
-    return t;
+    return arcSampleMemo(segs).length;
 }
 
 std::vector<Vec2d> BezierCurve::sampleByArcLength(int n) const {
     if (n <= 1) return {startPt()};
     if (n == 2) return {startPt(), endPt()};
-    double tot = arcLength(), step = tot / (n - 1);
+    ArcSampleMemo& memo = arcSampleMemo(segs);
+    ensureArcSampleIntervals(memo);
+    double tot = memo.length, step = tot / (n - 1);
     std::vector<Vec2d> out;
     out.push_back(startPt());
     double acc = 0, tgt = step;
-    for (auto& seg : segs) {
-        int sub = 50;
-        Vec2d prev = seg.ctrl[0];
-        double dt = 1.0 / sub;
-        for (int i = 1; i <= sub; ++i) {
-            Vec2d cur = seg.evaluate(i * dt);
-            double d = (cur - prev).norm();
+    for (const auto& interval : memo.intervals) {
+            const Vec2d& prev = interval.begin;
+            const Vec2d& cur = interval.end;
+            const double d = interval.length;
             while (acc + d >= tgt && (int)out.size() < n - 1) {
                 // 在 n-1 处停止，保留最后一个位置。
                 double f = (tgt - acc) / (d + 1e-12);
@@ -323,8 +381,6 @@ std::vector<Vec2d> BezierCurve::sampleByArcLength(int n) const {
                 tgt += step;
             }
             acc += d;
-            prev = cur;
-        }
     }
     // 末点强制取 endPt()，消除浮点采样导致的端点漂移。
     while ((int)out.size() >= n) out.pop_back();

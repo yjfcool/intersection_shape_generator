@@ -28,6 +28,12 @@ struct SampledCurve {
 // 所有构造 SampledCurve 的位置都应走这里，保证剪枝索引始终一致。
 void buildSampledCurveIndex(SampledCurve& sampled);
 
+/// 以公共业务端点容差检查采样折线相交；分层包围盒只剪去必然分离项。
+/// 可选近平行贴合检查保留旧调用语义，联合硬审计另用精确贴合谓词。
+bool sampledCurvesIntersectBusiness(
+    const SampledCurve& a, const SampledCurve& b, double endpoint_tol,
+    Vec2d* out = nullptr, bool detect_near_overlap = false);
+
 struct SampledSiblingCurve {
     ConnId id;
     SampledCurve sampled;

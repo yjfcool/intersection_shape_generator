@@ -1,6 +1,7 @@
 #pragma once
 #include "types.h"
 #include <unordered_map>
+#include <cstdint>
 
 namespace isg {
 
@@ -36,6 +37,9 @@ public:
     std::pair<int, int> worldToCell(const Vec2d&) const;
     Vec2d cellToWorld(int r, int c) const;
     bool valid() const { return !grid_.empty(); }
+    /// 网格内容版本：构建（含缓存命中）或局部更新后变化；复制保留版本。
+    /// 供仅依赖网格的派生索引准确失效，不能用对象地址判断场景未变化。
+    std::uint64_t revision() const { return revision_; }
 
 private:
     void rebuildGrid(const std::vector<Polygon2d>&);
@@ -63,6 +67,7 @@ private:
     BoundingBox2d roi_;
     int rows_ = 0, cols_ = 0;
     std::vector<double> grid_;
+    std::uint64_t revision_ = 0;
     std::vector<Polygon2d> buffered_;
     static std::unordered_map<CacheKey, std::vector<double>, CacheKeyHash> cache_map_;  ///< 静态缓存存储
 };

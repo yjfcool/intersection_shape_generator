@@ -10,4 +10,4 @@
 - If the full test suite is too slow to run, run the focused regression tests that jointly cover the changed behavior and explicitly report any broader tests that were not run.
 - Curve generation changes must preserve interactive performance: a single intersection should normally complete at millisecond scale, and the worst acceptable single-intersection generation time is under 15 seconds. Avoid exhaustive/global searches that can exceed this bound; when touching generation, constraints, ordering, shape preservation, or validation, verify representative single-intersection runtime before reporting completion.
 - When adding/modifying/deleting functions and functional modules, comments and documentation need to be synchronized.
-- If a conversation lasts longer than 20 minutes, it should automatically summarize and conclude, and provide suggestions for follow-up processing to prevent the process from going astray.
+- If a conversation lasts longer than 1 hour, it should automatically summarize and conclude, and provide suggestions for follow-up processing to prevent the process from going astray.

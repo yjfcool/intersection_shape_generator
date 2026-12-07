@@ -17,15 +17,25 @@ int main(int argc, char* argv[]) {
         files.emplace_back(argv[1]);
     } else {
         files = {
+            // 有人行横道/安全岛的非机动
+            std::string(PROJECT_ROOT_DIR) + "/datas/216784982_110004764.json",
+            ///*
             std::string(PROJECT_ROOT_DIR) + "/datas/216798546_110003449.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/216798546_110003457.json",
-            std::string(PROJECT_ROOT_DIR) + "/datas/216784982_110004764.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/216863072_100002096.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/216863735_100001549.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/216863736_100000844.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/216805874_100002465.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/216870130_100000993.json",
-/*
+
+            // 无人行横道的非机动
+            std::string(PROJECT_ROOT_DIR) + "/datas/216914386_100000035.json",
+            std::string(PROJECT_ROOT_DIR) + "/datas/216919975_100001191.json",
+            std::string(PROJECT_ROOT_DIR) + "/datas/216919972_110001175.json",
+            std::string(PROJECT_ROOT_DIR) + "/datas/216919972_110001174.json",
+            std::string(PROJECT_ROOT_DIR) + "/datas/216919971_110001165.json",
+
+            // 机动车道
             std::string(PROJECT_ROOT_DIR) + "/datas/100000915.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/100002465.json",//路口面
             std::string(PROJECT_ROOT_DIR) + "/datas/100000443.json",
@@ -50,7 +60,7 @@ int main(int argc, char* argv[]) {
             std::string(PROJECT_ROOT_DIR) + "/datas/100000643.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/100000643-0.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/100000598.json",
-            std::string(PROJECT_ROOT_DIR) + "/datas/100000699.json",*/
+            std::string(PROJECT_ROOT_DIR) + "/datas/100000699.json", //*/
         };
     }
 
@@ -75,7 +85,9 @@ int main(int argc, char* argv[]) {
             auto end_time = std::chrono::high_resolution_clock::now();
 
             auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-            std::cout << "GenTotal: " << duration.count() << " ms" << std::endl;
+
+            std::cout << (duration.count() > 15000 ? "\033[31m[W]" : "\033[0m") << "GenTotal: " << duration.count() << " ms" << "\033[0m" << std::endl;
+
             std::cout << "Performance Stats:" << std::endl;
             // std::cout << "    SDFBuild: " << out.perf.sdf_build_ms << " ms" << std::endl;
             // std::cout << "    Optimization: " << out.perf.optimize_ms << " ms" << std::endl;

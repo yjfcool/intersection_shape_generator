@@ -64,12 +64,8 @@ bool roadGapInExpanded(const Vec3d& p, const std::vector<Polygon2d>& polygons) {
     return inside;
 }
 
-/// 新增连接的空间门禁：完整线段不越fence/洞、不碰Boundary/障碍，且折线不自交。
-/// fence通过边界切分后逐区间检查，避免稀疏采样漏掉窄洞。
-/// @param allowed_contacts 允许与已有骨干公共端点相切的坐标；这些接触是道路Gap的合法
-/// 公共节点，不应被当作新的Boundary穿越。其它边界交点仍全部拒绝。
-bool safeRoadGapPath(const std::vector<Vec3d>& points, const IntersectionInput& input,
-                     const std::vector<Vec3d>& allowed_contacts = {}) {
+/// 检查折线有限、非退化且无自交/共线回折；独立于空间门禁以复核完整连接的拓扑。
+bool simpleRoadGapPath(const std::vector<Vec3d>& points) {
     if (points.size() < 2) return false;
     for (size_t i = 1; i < points.size(); ++i) {
         const Vec3d& a = points[i - 1];
@@ -77,6 +73,29 @@ bool safeRoadGapPath(const std::vector<Vec3d>& points, const IntersectionInput& 
         if (!std::isfinite(a.x()) || !std::isfinite(a.y()) || !std::isfinite(a.z()) ||
             !std::isfinite(b.x()) || !std::isfinite(b.y()) || !std::isfinite(b.z()) ||
             dist(a, b) < 1e-7) return false;
+        for (size_t j = 1; j + 1 < i; ++j) {
+            std::vector<double> hits;
+            roadGapCuts(a, b, points[j - 1], points[j], hits);
+            if (!hits.empty()) return false;
+        }
+        if (i >= 2) {
+            const Vec2d previous = a.xy() - points[i - 2].xy(), next = b.xy() - a.xy();
+            if (std::abs(cross2d(previous, next)) < 1e-8 && previous.dot(next) < 0) return false;
+        }
+    }
+    return true;
+}
+
+/// 新增连接的空间门禁：完整线段不越fence/洞、不碰Boundary/障碍，且折线不自交。
+/// fence通过边界切分后逐区间检查，避免稀疏采样漏掉窄洞。
+/// @param allowed_contacts 允许与已有骨干公共端点相切的坐标；这些接触是道路Gap的合法
+/// 公共节点，不应被当作新的Boundary穿越。其它边界交点仍全部拒绝。
+bool safeRoadGapPath(const std::vector<Vec3d>& points, const IntersectionInput& input,
+                     const std::vector<Vec3d>& allowed_contacts = {}) {
+    if (!simpleRoadGapPath(points)) return false;
+    for (size_t i = 1; i < points.size(); ++i) {
+        const Vec3d& a = points[i - 1];
+        const Vec3d& b = points[i];
         for (const auto& boundary : input.boundaries)
             for (size_t j = 1; j < boundary.geometry.points.size(); ++j) {
                 std::vector<double> hits;
@@ -108,17 +127,27 @@ bool safeRoadGapPath(const std::vector<Vec3d>& points, const IntersectionInput& 
             }
             if (!pointInPolygonSurface(b.xy(), input.area.geometry)) return false;
         }
-        for (size_t j = 1; j + 1 < i; ++j) {
-            std::vector<double> hits;
-            roadGapCuts(a, b, points[j - 1], points[j], hits);
-            if (!hits.empty()) return false;
-        }
-        if (i >= 2) {
-            const Vec2d previous = a.xy() - points[i - 2].xy(), next = b.xy() - a.xy();
-            if (std::abs(cross2d(previous, next)) < 1e-8 && previous.dot(next) < 0) return false;
-        }
     }
     return true;
+}
+
+/// 组骨干本身是路由参考，可能横穿组内车道边线；道路候选只新增Gap和骨干向外延长的范围。
+/// 内缩端点只删除原范围，不新增空间；不能用原骨干未变部分的既有交叉否决合法道路Gap。
+/// 返回的每段都必须单独执行空间门禁及与其它骨干判交，完整连接仍另验自交。
+std::vector<std::vector<Vec3d>> changedRoadGapParts(const std::vector<Vec3d>& points,
+    const Primitive& first, bool first_start, const Primitive& second, bool second_start) {
+    std::vector<std::vector<Vec3d>> parts{points};
+    const auto add_extension = [&](const Primitive& spine, bool start, const Vec3d& moved) {
+        const Vec3d endpoint = start ? spine.first : spine.last;
+        const Vec3d other = start ? spine.last : spine.first;
+        if ((moved.xy()-endpoint.xy()).dot(endpoint.xy()-other.xy()) > 1e-8 &&
+            dist(moved,endpoint) > 1e-7) parts.push_back({endpoint,moved});
+    };
+    if (!points.empty()) {
+        add_extension(first,first_start,points.front());
+        add_extension(second,second_start,points.back());
+    }
+    return parts;
 }
 
 /// 与其他骨干只能共享整条候选路径的端点；正长度重叠和内部交叉均须拒绝。
@@ -174,10 +203,11 @@ struct RoadGapNetwork {
         }
     }
 
-    /// 对两个外扩面裁剪RoadEdge，局部多源最短路按道路长度和到骨干端点距离选取有效区间。
+    /// 对两个外扩面裁剪RoadEdge；默认沿用原最短桥段，端部支撑线无法合法挂接时，
+    /// 可补一次以连续道路分量内最近骨干端点投影为锚点的查询，保留来源面内的真实转折。
     std::vector<Vec3d> path(const Vec3d& from, const Vec3d& to,
                            const std::vector<Polygon2d>& first, const std::vector<Polygon2d>& second,
-                           double radius) const {
+                           double radius, bool anchor_endpoints = false) const {
         std::vector<Vec3d> nodes;
         std::vector<std::vector<std::pair<size_t, double>>> neighbors;
         // 半径约束端点与道路网络的局部走廊，而不是要求每一条中间边同时贴近
@@ -197,6 +227,14 @@ struct RoadGapNetwork {
                 for (const auto& polygon : *polygons)
                     for (size_t i = 0; i < polygon.outer.size(); ++i)
                         roadGapCuts(segment.a, segment.b, polygon.outer[i], polygon.outer[(i + 1) % polygon.outer.size()], cuts);
+            // 只有原始顶点/面交点时，最短路会从外扩面最靠近缺口的位置出发，
+            // 丢掉横道面内的道路弯折；加入骨干端点到真实有限道路段的最近投影。
+            const Vec2d delta = segment.b.xy()-segment.a.xy();
+            if (anchor_endpoints) for (const auto* endpoint : {&from,&to}) {
+                const double t = std::max(0.0,std::min(1.0,
+                    (endpoint->xy()-segment.a.xy()).dot(delta)/delta.squaredNorm()));
+                cuts.push_back(t);
+            }
             uniqueRoadGapCuts(cuts);
             for (size_t i = 1; i < cuts.size(); ++i) {
                 const size_t a = node_for(segment.a + cuts[i - 1] * (segment.b - segment.a));
@@ -207,18 +245,52 @@ struct RoadGapNetwork {
             }
         }
         const size_t invalid = nodes.size();
+        // 每个连续道路分量分别保留最近来源/目标锚点。这样既保留完整端部转折，
+        // 也不会让另一条不连通但更近的道路抢占锚点；断缝/跨层仍不连通。
+        std::vector<size_t> component(nodes.size(),invalid);
+        std::vector<double> nearest_first, nearest_second;
+        std::vector<double> first_distance(nodes.size(),std::numeric_limits<double>::infinity());
+        std::vector<double> second_distance = first_distance;
+        if (anchor_endpoints) for (size_t start = 0; start < nodes.size(); ++start) {
+            if (component[start] != invalid) continue;
+            const size_t id = nearest_first.size();
+            nearest_first.push_back(std::numeric_limits<double>::infinity());
+            nearest_second.push_back(std::numeric_limits<double>::infinity());
+            std::vector<size_t> pending{start}; component[start] = id;
+            for (size_t cursor = 0; cursor < pending.size(); ++cursor) {
+                const size_t node = pending[cursor];
+                if (roadGapInExpanded(nodes[node],first)) {
+                    first_distance[node] = (nodes[node].xy()-from.xy()).norm();
+                    nearest_first[id] = std::min(nearest_first[id],first_distance[node]);
+                }
+                if (roadGapInExpanded(nodes[node],second)) {
+                    second_distance[node] = (nodes[node].xy()-to.xy()).norm();
+                    nearest_second[id] = std::min(nearest_second[id],second_distance[node]);
+                }
+                for (const auto& neighbor : neighbors[node]) if (component[neighbor.first] == invalid) {
+                    component[neighbor.first] = id; pending.push_back(neighbor.first);
+                }
+            }
+        }
         std::vector<double> distances(nodes.size(), std::numeric_limits<double>::infinity());
         std::vector<size_t> previous(nodes.size(), invalid);
         std::priority_queue<std::pair<double, size_t>, std::vector<std::pair<double, size_t>>,
                             std::greater<std::pair<double, size_t>>> queue;
-        for (size_t i = 0; i < nodes.size(); ++i) if (roadGapInExpanded(nodes[i], first)) {
-            distances[i] = (nodes[i].xy() - from.xy()).norm(); queue.push({distances[i], i});
+        if (!anchor_endpoints) for (size_t i = 0; i < nodes.size(); ++i) {
+            if (roadGapInExpanded(nodes[i],first)) first_distance[i] = (nodes[i].xy()-from.xy()).norm();
+            if (roadGapInExpanded(nodes[i],second)) second_distance[i] = (nodes[i].xy()-to.xy()).norm();
+        }
+        for (size_t i = 0; i < nodes.size(); ++i) if (std::isfinite(first_distance[i]) &&
+            (!anchor_endpoints || (first_distance[i] <= nearest_first[component[i]] + 1e-8 &&
+                                   std::isfinite(nearest_second[component[i]])))) {
+            distances[i] = first_distance[i]; queue.push({distances[i], i});
         }
         size_t best = invalid; double best_cost = std::numeric_limits<double>::infinity();
         while (!queue.empty()) {
             const auto current = queue.top(); queue.pop();
             if (current.first > distances[current.second] + 1e-8 || current.first > 4 * radius) continue;
-            if (roadGapInExpanded(nodes[current.second], second)) {
+            if (std::isfinite(second_distance[current.second]) &&
+                (!anchor_endpoints || second_distance[current.second] <= nearest_second[component[current.second]] + 1e-8)) {
                 const double cost = current.first + (nodes[current.second].xy() - to.xy()).norm();
                 if (cost < best_cost && previous[current.second] != invalid) { best = current.second; best_cost = cost; }
             }
@@ -245,7 +317,8 @@ struct RoadGapNetwork {
     }
 };
 
-/// 沿一致的内侧法向偏移道路折线；用支撑线交点保持平行形态，过长尖角不接受。
+/// 沿整段道路相对中心的主导内侧统一偏移；凹形道路的局部支撑线可跨过中心，不能据此翻侧或拒绝。
+/// 用支撑线交点保持平行形态，过长尖角不接受；实际越界/穿障由完整路径空间门禁检查。
 /// 首尾与原骨干无限线求交但禁止吞掉/反转骨干，交点Z沿原骨干插值。
 bool shiftedRoadGap(std::vector<Vec3d>& points, const Vec2d& center,
                     const Primitive& first, bool first_start, const Primitive& second, bool second_start,
@@ -261,8 +334,7 @@ bool shiftedRoadGap(std::vector<Vec3d>& points, const Vec2d& center,
     if (std::abs(side_score) < 1e-8) return false;
     for (size_t i = 0; i < normals.size(); ++i) {
         normals[i] *= side_score > 0 ? options.inward_offset : -options.inward_offset;
-        // 整条连续道路统一选侧；局部若转到路口中心的反侧则拒绝，不输出局部向外偏移。
-        if (normals[i].dot(center - 0.5 * (points[i].xy() + points[i + 1].xy())) < -1e-8) return false;
+        // 凹形道路不能按每段无限半平面判内外；统一选侧后保留全部转折，交由实际边界验收。
     }
     std::vector<Vec3d> shifted = points;
     shifted.front() = Vec3d(points.front().xy() + normals.front(), points.front().z());

@@ -41,50 +41,97 @@ bool bfsReachable(const SDFField& sdf, const Polygon2d& fence,
                   const Vec2d& start, const Vec2d& goal, double mc) {
     if (!sdf.valid())
         return true;
-    std::pair<int, int> _sc = sdf.worldToCell(start);
-    int sr = _sc.first;
-    int sc_ = _sc.second;
-    std::pair<int, int> _gc = sdf.worldToCell(goal);
-    int gr = _gc.first;
-    int gc_ = _gc.second;
-    int rows = sdf.rows(), cols = sdf.cols();
-    auto key = [&](int r, int c) { return r * cols + c; };
-    std::unordered_set<int> vis;
-    std::queue<std::pair<int, int>> q;
-    // 起终点由连接关系强制指定，其所在栅格必须视为可行域的一部分：连接点通常
-    // 就落在围栏（路口面）边界上，格心因半格偏移常常落到围栏外，若一并套用
-    // 围栏/净距门禁，任何干净通道都会被误判成拓扑死锁。
-    auto isEndpointCell = [&](int r, int c) {
-        return (r == sr && c == sc_) || (r == gr && c == gc_);
+    // 同一网格/围栏/净距只标记一次八邻域自由连通分量。原实现每条连接
+    // 都完整洪泛同一通道，且重复哈希访问格点；这里惰性标记所查询的分量，
+    // 路径判据与原BFS完全一致。两槽只缓存近期场景，SDF内容版本和完整
+    // 围栏比较共同保证重建、局部更新、复制和围栏修改时准确失效。
+    struct Components {
+        std::uint64_t revision = 0;
+        double clearance = 0.0;
+        Polygon2d fence;
+        int rows = 0, cols = 0, next_label = 0;
+        std::vector<int> labels;  // 0未知，-1不可通行，正数为自由分量。
+        std::vector<int> queue;
     };
-    auto push = [&](int r, int c) {
-        if (r < 0 || r >= rows || c < 0 || c >= cols)
-            return;
-        if (vis.count(key(r, c)))
-            return;
-        if (!isEndpointCell(r, c)) {
-            Vec2d w = sdf.cellToWorld(r, c);
-            std::pair<double, Vec2d> _q = sdf.queryWithGrad(w);
-            if (_q.first < mc)
-                return;
-            if (!fence.outer.empty() && !polygonContains(fence, w))
-                return;
+    static thread_local std::vector<Components> cache(2);
+    static thread_local std::size_t next_slot = 0;
+    Components* components = nullptr;
+    for (auto& entry : cache) {
+        if (entry.revision == sdf.revision() && entry.clearance == mc &&
+            entry.fence.outer == fence.outer && entry.fence.holes == fence.holes) {
+            components = &entry;
+            break;
         }
-        vis.insert(key(r, c));
-        q.push({r, c});
-    };
-    push(sr, sc_);
-    int dx[] = {0, 0, 1, -1, 1, 1, -1, -1}, dy[] = {1, -1, 0, 0, 1, -1, 1, -1};
-    while (!q.empty()) {
-        std::pair<int, int> _fr = q.front();
-        int r = _fr.first;
-        int c = _fr.second;
-        q.pop();
-        if (r == gr && c == gc_)
-            return true;
-        for (int d = 0; d < 8; ++d)
-            push(r + dx[d], c + dy[d]);
     }
+    if (!components) {
+        components = &cache[next_slot];
+        next_slot = (next_slot + 1) % cache.size();
+        components->revision = sdf.revision();
+        components->clearance = mc;
+        components->fence = fence;
+        components->rows = sdf.rows();
+        components->cols = sdf.cols();
+        components->next_label = 0;
+        components->labels.assign(components->rows * components->cols, 0);
+    }
+    Components& grid = *components;
+    const auto start_cell = sdf.worldToCell(start), goal_cell = sdf.worldToCell(goal);
+    const int sr = start_cell.first, sc = start_cell.second;
+    const int gr = goal_cell.first, gc = goal_cell.second;
+    const auto inside = [&](int r, int c) {
+        return r >= 0 && r < grid.rows && c >= 0 && c < grid.cols;
+    };
+    if (!inside(sr, sc) || !inside(gr, gc)) return false;
+    // 原BFS将首尾两格强制纳入可行域，因此同格/相邻端点无须经过自由格。
+    if (std::abs(sr - gr) <= 1 && std::abs(sc - gc) <= 1) return true;
+    const auto visit = [&](int r, int c, int label) {
+        if (!inside(r, c)) return;
+        const int index = r * grid.cols + c;
+        if (grid.labels[index] != 0) return;
+        const Vec2d world = sdf.cellToWorld(r, c);
+        if (sdf.queryWithGrad(world).first < mc ||
+            (!fence.outer.empty() && !polygonContains(fence, world))) {
+            grid.labels[index] = -1;
+            return;
+        }
+        grid.labels[index] = label;
+        grid.queue.push_back(index);
+    };
+    const int dr[] = {0, 0, 1, -1, 1, 1, -1, -1};
+    const int dc[] = {1, -1, 0, 0, 1, -1, 1, -1};
+    const auto component_at = [&](int r, int c) {
+        if (!inside(r, c)) return -1;
+        const int index = r * grid.cols + c;
+        if (grid.labels[index] != 0) return grid.labels[index];
+        grid.queue.clear();
+        const int label = ++grid.next_label;
+        visit(r, c, label);
+        for (std::size_t front = 0; front < grid.queue.size(); ++front) {
+            const int current = grid.queue[front];
+            const int row = current / grid.cols, col = current % grid.cols;
+            for (int d = 0; d < 8; ++d) visit(row + dr[d], col + dc[d], label);
+        }
+        return grid.labels[index];
+    };
+    const auto endpoint_components = [&](int r, int c) {
+        std::vector<int> labels;
+        const int direct = component_at(r, c);
+        if (direct > 0) labels.push_back(direct);
+        else {
+            // 连接点格心可能在面外或障碍/净距内；原语义允许从该格迈入
+            // 任一相邻自由分量，但不能把其它不通行格当作桥梁。
+            for (int d = 0; d < 8; ++d) {
+                const int label = component_at(r + dr[d], c + dc[d]);
+                if (label > 0 && std::find(labels.begin(), labels.end(), label) == labels.end())
+                    labels.push_back(label);
+            }
+        }
+        return labels;
+    };
+    const auto from = endpoint_components(sr, sc);
+    const auto to = endpoint_components(gr, gc);
+    for (int label : from)
+        if (std::find(to.begin(), to.end(), label) != to.end()) return true;
     return false;
 }
 
@@ -164,7 +211,7 @@ ConnectivityCurve makeFallbackCurve(const PreCheckResult& pre, const Connectivit
     out.entry_lane_id = conn.entry_lane_id;
     out.exit_lane_id = conn.exit_lane_id;
     out.turn_type = conn.turn_type;
-    out.lane_type = conn.lane_type;
+    out.motor_lane = conn.motor_lane;
     out.violation.type = pre.type;
     out.fixed_shape = conn.fixed_shape;
     if (pre.type == ViolationInfo::InfeasibilityType::TopologicalBlock) {

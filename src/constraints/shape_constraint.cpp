@@ -9,6 +9,7 @@
 #include "optimizer/sdf_field.h"
 #include "preprocessing/crosswalk_clearance_calculator.h"
 #include "preprocessing/uturn_family_builder.h"
+#include "generation/straight_family_template.h"
 #include "utils.h"
 
 #include <algorithm>
@@ -39,6 +40,27 @@ bool isGeometricUTurn(const CurveGenerationContext& context) {
     return context.connectivity && isGeometricUTurnByTurnType(
         context.connectivity->turn_type, context.entry.second,
         context.exit.second);
+}
+
+// 仅同入、同退出组、至少三条近同向直行的避让族使用共同入口契约。
+// 不完整候选状态不作族判定；最终状态和单段必要性复算都使用同一完整族快照。
+bool straightEntryFamilyCompatible(const BezierCurve& curve,
+    const CurveGenerationContext& context,const GenerationState& state) {
+    if(!context.scene || !context.connectivity ||
+        !usesStraightEntryFamilyContract(context.scene->view.input(),*context.connectivity))return true;
+    const auto& input=context.scene->view.input();std::vector<BezierCurve> family;
+    const auto& member=*context.connectivity;
+    for(const auto& c:input.connectivities) {
+        if(c.entry_lane_id!=member.entry_lane_id || c.exitGroupId!=member.exitGroupId ||
+            c.turn_type!=ConnTurnType::Straight)continue;
+        if(c.id==member.id)family.push_back(curve);
+        else {
+            const auto it=state.accepted_curves.find(c.id);
+            if(it==state.accepted_curves.end())return true;
+            family.push_back(it->second);
+        }
+    }
+    return family.size()<3 || family.size()>8 || straightFamilyEntrySpreadBalanced(family);
 }
 
 bool signFlip(const BezierCurve& curve, double eps = 0.10) {
@@ -84,31 +106,9 @@ double endpointTurnAngle(const CurveGenerationContext& context,
     return std::atan2(std::abs(cross2d(t0, t1)), t0.dot(t1));
 }
 
-// 两段表达的直行，其分段接点处允许的最大曲率（R >= 4m）。
-//
-// 原值 3.0 相当于允许 0.33m 转弯半径，对"直行应尽量平直"（需求 1.4①）等于没有
-// 约束：100000385-u 的直行 41 用两段绕过边缘，两段把手都只取自身弦的 0.12，
-// 中间腿却有 14m，接点曲率因此高达 0.7295（R=1.37m），肉眼是一个折角，却同时
-// 满足 arc/chord 1.013、横向 0.076 和旧的 3.0 上限。
-//
-// 4m 取自 elasticBandSmooth 的 kappa_max 缺省值 0.25——项目自身的平滑目标半径。
-// 一条直行的分段接点半径小于平滑目标半径时，接点就是折角而不是平直过渡。
-constexpr double kTwoSegmentStraightMaxCurvature = 0.25;
-
-// 普通曲线用两段表达的"必要性"判据（需求 1.3）。
-//
-// 需求只承认三类多段场景：避障、固有形态、掉头。掉头在 evaluateOrdinaryShape
-// 入口已被 isGeometricUTurn 排除，固有形态由 constraint.fixed_shape 单独把关，
-// 因此普通曲线用两段的唯一合法理由是"自然单段确实过不去
-// Obstacle / Boundary / 围栏"。原实现只检查两段形态是否"光滑合法"，一条完全
-// 干净的两段直行（如 (0,0)-(0,5)-(0,10)）因此可以无代价地通过，等于把
-// 需求 1.3 的"尽量单段"退化成"随便几段都行"。
-//
-// 这里直接沿端点切向轴扫一族单段 cubic：只要其中任意一条同时通过三项物理判据，
-// 两段形态就没有避让价值，必须判违收回单段。物理口径与 ConstraintEvaluator
-// 的 physical.* 完全一致，避免"形态放过、物理判违"的自相矛盾。
-//
-// 只在 numSegments()==2 这条稀有分支上计算：正常单段候选一次也不会走到。
+// 少段必要性复核：寻找同时满足形态、物理及当前整图同簇关系的单段替代。
+// 它只证明给定最终邻居下存在可替代单段，不代表全图单段域的几何可解性证明。
+// 候选建池期间可关闭该表达检查，由联合求解按总附加段数选择；最终审计开启。
 bool singleCubicAvoidanceIsPossible(const CurveGenerationContext& context,
                                     const GenerationState& state,
                                     const Vec2d& chord) {
@@ -125,14 +125,39 @@ bool singleCubicAvoidanceIsPossible(const CurveGenerationContext& context,
     const Polygon2d* fence =
         profile.enforce_fence && !input.area.geometry.outer.empty()
             ? &input.area.geometry : nullptr;
-    // 把手比例覆盖生成侧实际使用的整个区间（buildPreferredSingleCubic 的
-    // 0.4 回退、buildAlphaCandidates 的常用取值以及 2/3 交点升阶的上界）。
+    // 左右转存在方向交点时按该交点限幅，显式直行仍使用弦长联合预算；
+    // 两侧采用有限非对称网格，避免只检查对称 alpha 而漏掉窄物理通道。
+    const OrdinarySingleCubicHandleBounds bounds =
+        ordinarySingleCubicHandleBounds(p0, t0, p1, t1, true,
+                                       context.connectivity->turn_type);
     static const double kHandleFractions[] = {
-        0.20, 0.25, 1.0 / 3.0, 0.40, 0.50, 2.0 / 3.0};
-    for (double alpha : kHandleFractions) {
+        0.20, 1.0 / 3.0, 0.50, 2.0 / 3.0, 0.80, 1.0};
+    for (double start_fraction : kHandleFractions) {
+      for (double end_fraction : kHandleFractions) {
+        const double start_handle = std::max(
+            bounds.start_min,
+            std::min(bounds.start_max, start_fraction * bounds.start_max));
+        const double end_handle = std::max(
+            bounds.end_min,
+            std::min(bounds.end_max, end_fraction * bounds.end_max));
         BezierCurve single;
-        single.segs.push_back(makeCubicG1(p0, t0, p1, t1, alpha));
+        BezierSegment segment;
+        segment.ctrl[0] = p0;
+        segment.ctrl[1] = p0 + bounds.start_dir * start_handle;
+        segment.ctrl[2] = p1 - bounds.end_dir * end_handle;
+        segment.ctrl[3] = p1;
+        single.segs.push_back(segment);
         if (single.empty())
+            continue;
+        if (!ordinarySingleCubicControlsValid(
+                single, p0, t0, p1, t1, 1e-5, true,
+                context.connectivity->turn_type) ||
+            curveSelfIntersectsBusiness(single, 1.0))
+            continue;
+        // 只递归审计一段分支，不会再次进入两段必要性扫描。与候选准入使用
+        // 同一形态口径，避免急转向可行域只剩过平单段时把两段域错误清空。
+        if (evaluateOrdinaryShape(single, context, state).state ==
+            ConstraintState::Violated)
             continue;
         if (fence != nullptr && !curveInsideFence(single, *fence, 64))
             continue;
@@ -178,56 +203,37 @@ bool singleCubicAvoidanceIsPossible(const CurveGenerationContext& context,
             }
         }
 
-        // “单段可行”还必须包含同簇拓扑约束。否则单段虽然避开了物理
-        // 边界，却可能穿过已经接受的同簇曲线；这会把本应采用两段绕行的
-        // 候选错误地判成普通形态可行。这里使用最终审计的 1.5m 端点
-        // 容差，与 diag_all_violations 的业务相交口径一致。
-        if (context.scene->cluster_topology && context.connectivity) {
-            constexpr double kOrdinaryClusterEndpointTolerance = 1.5;
-            const ClusterTopology& topology = *context.scene->cluster_topology;
-            bool cluster_blocked = false;
-            for (const auto& pair : topology.pairs) {
-                ConnId sibling_id;
-                if (pair.id_a == context.connectivity->id)
-                    sibling_id = pair.id_b;
-                else if (pair.id_b == context.connectivity->id)
-                    sibling_id = pair.id_a;
-                else
-                    continue;
-                if (sibling_id == context.connectivity->id)
-                    continue;
-                const auto sibling = state.accepted_curves.find(sibling_id);
-                if (sibling == state.accepted_curves.end())
-                    continue;
-
-                const bool adherence = curvesHaveForbiddenAdherenceForAudit(
-                    single, sibling->second, kOrdinaryClusterEndpointTolerance);
-                const bool crossing = curvesIntersectBusiness(
-                    single, sibling->second, kOrdinaryClusterEndpointTolerance);
-                if (adherence)
-                    cluster_blocked = true;
-                else if (crossing &&
-                         !(pair.exempt == CrossExemption::StructuralCross &&
-                           profile.allow_structural_cross) &&
-                         !(pair.exempt == CrossExemption::ObstacleCross &&
-                           profile.allow_obstacle_cross_exemption))
-                    cluster_blocked = true;
-                if (cluster_blocked)
+        // 同簇也是硬约束：物理上可过、却与最终邻居相交的单段不能
+        // 单独否决联合求出的必要两段。结构性交叉豁免仍不允许重叠。
+        bool cluster_conflict = false;
+        if (context.scene->cluster_topology && context.connectivity)
+            for (const auto& pair : context.scene->cluster_topology->pairs) {
+                ConnId sibling;
+                if (pair.id_a == context.connectivity->id) sibling = pair.id_b;
+                else if (pair.id_b == context.connectivity->id) sibling = pair.id_a;
+                else continue;
+                const auto other = state.accepted_curves.find(sibling);
+                if (other == state.accepted_curves.end()) continue;
+                if (curvesHaveForbiddenAdherenceForAudit(single, other->second, 0.15, 1e-4) ||
+                    (pair.exempt != CrossExemption::StructuralCross &&
+                     curvesIntersectBusiness(single, other->second, 0.15))) {
+                    cluster_conflict = true;
                     break;
+                }
             }
-            if (cluster_blocked)
-                continue;
-        }
-        return true;  // 找到一条物理可行的单段：两段没有避让理由。
+        if (cluster_conflict) continue;
+        return true;  // 找到一条联合约束合格的直接单段替代。
+
+      }
     }
     return false;
 }
 
-bool twoSegmentWaypointShapeAcceptable(const BezierCurve& curve,
+bool ordinaryAvoidanceShapeAcceptable(const BezierCurve& curve,
                                        const CurveGenerationContext& context,
                                        const Vec2d& chord,
                                        double turn_strength) {
-    if (curve.numSegments() != 2 || chord.norm() < 1e-6 ||
+    if ((curve.numSegments() != 2 && curve.numSegments() != 3) || chord.norm() < 1e-6 ||
         context.entry.second.norm() < 1e-8 || context.exit.second.norm() < 1e-8)
         return false;
     const Vec2d start_tan = curve.startTan();
@@ -237,21 +243,24 @@ bool twoSegmentWaypointShapeAcceptable(const BezierCurve& curve,
         end_tan.normalized().dot(context.exit.second.normalized()) < 0.95)
         return false;
 
-    const BezierSegment& first = curve.segs.front();
-    const BezierSegment& second = curve.segs.back();
-    const Vec2d left_tan = first.evalDeriv1(1.0);
-    const Vec2d right_tan = second.evalDeriv1(0.0);
-    if (left_tan.norm() < 1e-8 || right_tan.norm() < 1e-8 ||
-        left_tan.normalized().dot(right_tan.normalized()) < 0.98 ||
-        (second.ctrl[3] - first.ctrl[0]).norm() < 1e-6 ||
-        (first.ctrl[3] - first.ctrl[0]).norm() < 0.30 ||
-        (second.ctrl[3] - second.ctrl[0]).norm() < 0.30)
+    if (curve.numSegments() == 3 &&
+        (!segmentStraight(curve.segs.front()) || !segmentStraight(curve.segs.back())))
         return false;
-    // 每段控制多边形必须沿自身弦单调，理由同单段的弦方向联合预算，
-    // 见 cubicControlPolygonMonotone。
-    if (!cubicControlPolygonMonotone(first) ||
-        !cubicControlPolygonMonotone(second))
-        return false;
+    for (std::size_t i = 0; i < curve.segs.size(); ++i) {
+        const auto& segment = curve.segs[i];
+        if ((segment.ctrl[3] - segment.ctrl[0]).norm() < 0.05 ||
+            !cubicControlPolygonMonotone(segment)) return false;
+        if (i == 0) continue;
+        const auto& previous = curve.segs[i - 1];
+        const auto left = previous.evalDeriv1(1.0), right = segment.evalDeriv1(0.0);
+        if ((previous.ctrl[3] - segment.ctrl[0]).norm() > 1e-8 ||
+            left.norm() < 1e-8 || right.norm() < 1e-8 ||
+            left.normalized().dot(right.normalized()) < 0.999) return false;
+    }
+    // 两段路点保留原来的最小段长，三段首尾仅表达实际需要的短直行。
+    if (curve.numSegments() == 2 &&
+        ((curve.segs[0].ctrl[3] - curve.segs[0].ctrl[0]).norm() < 0.30 ||
+         (curve.segs[1].ctrl[3] - curve.segs[1].ctrl[0]).norm() < 0.30)) return false;
 
     const double ratio = curve.arcLength() / chord.norm();
     double max_lateral = 0.0;
@@ -263,7 +272,7 @@ bool twoSegmentWaypointShapeAcceptable(const BezierCurve& curve,
 
     if (turn_strength <= 0.25)
         return ratio <= 1.12 && max_lateral / chord.norm() <= 0.12 &&
-               curve.maxCurvature(40) <= kTwoSegmentStraightMaxCurvature;
+               curve.maxCurvature(kOrdinaryStraightCurvatureSamples) <= kOrdinaryStraightMaxCurvature;
     return ratio >= ordinaryTurnArcChordFloor(
                         endpointTurnAngle(context, chord), chord.norm()) &&
            ratio <= 1.45 && max_lateral / chord.norm() <= 0.45 &&
@@ -337,32 +346,44 @@ ConstraintResult evaluateOrdinaryShape(const BezierCurve& curve,
     if (!context.connectivity || isGeometricUTurn(context))
         return satisfied("shape.ordinary.not_applicable");
     if (curve.empty()) return violated("shape.ordinary", "ordinary curve is empty");
+    if(!straightEntryFamilyCompatible(curve,context,state))
+        return violated("shape.ordinary.straight_family",
+            "shared-entry avoidance family has crossing handles or unbalanced local spread");
     const Vec2d chord = context.exit.first - context.entry.first;
-    if (curve.numSegments() == 2) {
+    if (curve.numSegments() == 2 || curve.numSegments() == 3) {
         const Vec2d t0 = context.entry.second.norm() > 1e-8
             ? context.entry.second.normalized() : chord.normalized();
-        const double turn_strength = std::abs(cross2d(t0, chord.normalized()));
-        if (!twoSegmentWaypointShapeAcceptable(
+        // 端部近同向的显式直行不能因整体横向错位改走高曲率转弯门禁。
+        const double geometric_strength = std::abs(cross2d(t0, chord.normalized()));
+        const double turn_strength = ordinaryShapeTurnStrength(
+            context.connectivity->turn_type, geometric_strength,
+            context.exit.second.norm() > 1e-8
+                ? (context.exit.second.normalized() - t0).norm() : 1.0);
+        if (!ordinaryAvoidanceShapeAcceptable(
                 curve, context, chord, turn_strength))
             return violated("shape.ordinary.waypoint",
-                            "ordinary two-segment waypoint curve is not a smooth legal arch");
+                            "ordinary avoidance curve is not a smooth legal arch");
         // 形态合法还不够：需求 1.3 只在单段确实表达不出来时才允许多段。
-        if (singleCubicAvoidanceIsPossible(context, state, chord))
+        if (context.profile.check_ordinary_min_segments &&
+            singleCubicAvoidanceIsPossible(context, state, chord))
             return violated("shape.ordinary.single_segment",
-                            "ordinary curve uses two segments while a single cubic is feasible");
+                            "ordinary curve uses multiple segments while a single cubic is feasible");
         return satisfied("shape.ordinary.waypoint");
     }
     if (curve.numSegments() != 1)
         return violated("shape.ordinary.single_segment", "ordinary curve must be one cubic segment");
     if (chord.norm() < 1e-6) return violated("shape.ordinary.chord", "ordinary curve has degenerate chord");
     const Vec2d t0 = context.entry.second.norm() > 1e-8 ? context.entry.second.normalized() : chord.normalized();
-    const double turn_strength = std::abs(cross2d(t0, chord.normalized()));
-    // 方向交点是普通曲线的自然形态参考，不是物理避让的硬边界。
-    // 密集 Boundary 链场景可能需要沿端点切向轴延长把手才能绕开边缘；
-    // 单段、轴向、G1、弧长和曲率约束仍保持硬性检查。
+    const double geometric_strength = std::abs(cross2d(t0, chord.normalized()));
+    const double turn_strength = ordinaryShapeTurnStrength(
+        context.connectivity->turn_type, geometric_strength,
+        context.exit.second.norm() > 1e-8
+            ? (context.exit.second.normalized() - t0).norm() : 1.0);
+    // 左右转按方向交点限制把手，显式直行按弦长联合预算验收。
+    // 道路方向偏斜不能把直行误限成极短把手；端点轴、G1和形态门禁保持有效。
     if (!ordinarySingleCubicControlsValid(curve, context.entry.first, t0,
                                           context.exit.first, context.exit.second,
-                                          1e-5, false))
+                                          1e-5, true, context.connectivity->turn_type))
         return violated("shape.ordinary.controls", "ordinary cubic controls leave endpoint tangent axes");
     const Vec2d start_tangent = curve.startTan();
     const Vec2d end_tangent = curve.endTan();
@@ -372,14 +393,18 @@ ConstraintResult evaluateOrdinaryShape(const BezierCurve& curve,
         end_tangent.normalized().dot(context.exit.second.normalized()) < 0.95)
         return violated("shape.ordinary.g1", "ordinary curve endpoint tangents do not match lane frames");
     const double ratio = curve.arcLength() / chord.norm();
-    const double lateral = [&]() {
-        double maximum = 0.0;
-        for (const auto& point : curve.sampleByArcLength(64))
-            maximum = std::max(maximum, std::abs(cross2d(chord.normalized(), point - context.entry.first)));
-        return maximum / chord.norm();
-    }();
     if (turn_strength <= 0.25) {
-        if (ratio > 1.08 || lateral > 0.08 || curve.maxCurvature(40) > 3.0)
+        // 横偏只参与直行门禁；普通左右转不使用该值，避免宽候选域中
+        // 为每次转弯形态审计重复构造无效的64点弧长采样。
+        const double lateral = [&]() {
+            double maximum = 0.0;
+            for (const auto& point : curve.sampleByArcLength(64))
+                maximum = std::max(maximum, std::abs(cross2d(chord.normalized(), point - context.entry.first)));
+            return maximum / chord.norm();
+        }();
+        // 弧长和横偏很小也可能在端点形成尖钩；段数不能改变平滑门槛。
+        if (ratio > 1.08 || lateral > 0.08 ||
+            curve.maxCurvature(kOrdinaryStraightCurvatureSamples) > kOrdinaryStraightMaxCurvature)
             return violated("shape.ordinary.straight", "straight curve is not sufficiently straight");
     } else {
         // 与生成侧 isNonUTurnTurnShapeAcceptable() 的短急弯例外保持一致。
@@ -389,11 +414,10 @@ ConstraintResult evaluateOrdinaryShape(const BezierCurve& curve,
             ratio >= 1.005 && ratio <= 1.08 &&
             curve.maxCurvature(40) <= 6.0 && !signFlip(curve))
             return satisfied("shape.ordinary");
-        // arc/chord 下限按端点转角折算（见 ordinaryTurnArcChordFloor）：
-        // 需求写的常数是按 90° 折算出来的，浅转时常数超过同转角圆弧的
-        // 理论比例，任何合规单拱都不可能达到。
-        const double minimum_ratio = ordinaryTurnArcChordFloor(
-            endpointTurnAngle(context, chord), chord.norm());
+        // 与生成侧共用端点几何基准：浅转及方向交点两侧不等长时，
+        // 不用等半径圆弧的门槛强迫单段鼓包或拆段。
+        const double minimum_ratio = ordinaryCurveArcChordFloor(
+            curve, chord.norm());
         const double maximum_ratio = chord.norm() <= 15.0 ? 1.40 : 1.35;
         if (ratio < minimum_ratio || ratio > maximum_ratio ||
             curve.maxCurvature(40) > 2.5 || signFlip(curve))

@@ -14,10 +14,27 @@
 
 #include "constraints/boundary_safety.h"
 #include "curve/bezier.h"
+#include "generation/curve_sampling.h"
+#include "geometry/predicates.h"
+#include <random>
 #include "types.h"
 #include "utils.h"
+#include "perf_measurement.h"
 
 using namespace isg;
+
+TEST_CASE("Repeated timing rejects a single hard-limit overrun", "[perf_cache][timing]") {
+    // 中位数合格不能掩盖尾部18.806秒；同时锁定偶数次和单次统计。
+    const auto tail = summarizePerformance({11229.0, 18806.0, 11361.0});
+    CHECK(tail.minimum == 11229.0);
+    CHECK(tail.median == 11361.0);
+    CHECK(tail.maximum == 18806.0);
+    CHECK(tail.exceedsHardLimit(15000.0));
+    const auto even = summarizePerformance({4000.0, 1000.0, 3000.0, 2000.0});
+    CHECK(even.median == 2500.0);
+    CHECK_FALSE(even.exceedsHardLimit(15000.0));
+    CHECK(summarizePerformance({14999.0}).maximum == 14999.0);
+}
 
 namespace {
 
@@ -53,6 +70,42 @@ BezierCurve straightCurve(const Vec2d& from, const Vec2d& to) {
 }
 
 }  // namespace
+
+TEST_CASE("Sampled pair block masks match unindexed intersections and first witnesses",
+          "[perf_cache][joint_candidate][cluster]") {
+    // 索引关闭后使用原逐段双循环作为独立参照；覆盖最后不完整块、
+    // 64块位图边界、超过64块的回退、反序与共享端点容差。
+    for (int count : {15, 48, 239, 1025, 1042}) {
+        for (int mode = 0; mode < 4; ++mode) {
+            SampledCurve a, b;
+            for (int i = 0; i < count; ++i) {
+                const double t = double(i) / (count - 1);
+                const double x = -15.0 + 30.0 * t;
+                a.pts.push_back(Vec2d(x, 3.0 * std::sin(6.0 * t)));
+                b.pts.push_back(Vec2d(x, mode == 0 ? 8.0 :
+                    mode == 1 ? -2.0 + 4.0 * t :
+                    mode == 2 ? 3.0 * std::sin(6.0 * t) : 3.0 * t));
+            }
+            if (mode == 3) std::reverse(b.pts.begin(), b.pts.end());
+            a.start = a.pts.front(); a.end = a.pts.back();
+            b.start = b.pts.front(); b.end = b.pts.back();
+            buildSampledCurveIndex(a); buildSampledCurveIndex(b);
+            auto plain_a = a, plain_b = b;
+            plain_a.segment_boxes.clear(); plain_a.block_boxes.clear();
+            plain_b.segment_boxes.clear(); plain_b.block_boxes.clear();
+            for (bool near_overlap : {false, true}) {
+                Vec2d indexed_hit(123, 456), plain_hit = indexed_hit;
+                const bool indexed = sampledCurvesIntersectBusiness(
+                    a, b, 0.15, &indexed_hit, near_overlap);
+                const bool plain = sampledCurvesIntersectBusiness(
+                    plain_a, plain_b, 0.15, &plain_hit, near_overlap);
+                INFO("points=" << count << " mode=" << mode << " near=" << near_overlap);
+                CHECK(indexed == plain);
+                CHECK(indexed_hit.isApprox(plain_hit, 1e-12));
+            }
+        }
+    }
+}
 
 TEST_CASE("findLane cache keeps per-input results separate", "[perf_cache]") {
     IntersectionInput a;
@@ -205,4 +258,87 @@ TEST_CASE("boundary contact survives bounding-box pruning", "[perf_cache]") {
     const BoundarySafetyResult graze =
         curveBoundarySafety(across, grazing, center, 128, 0.15);
     CHECK(graze.intersects);
+}
+
+TEST_CASE("indexed adherence preserves the public predicate at tolerance edges",
+          "[perf_cache][adherence][joint]") {
+    // 独立原内核作判定基准；包含容差边界、端点豁免、反序、重复点和长折线。
+    // 不能用更粗采样或更宽容差换取联合搜索速度。
+    const auto check = [&](const std::vector<Vec2d>& a, const std::vector<Vec2d>& b,
+                           double endpoint, double tolerance) {
+        const auto ai = buildAdherencePolylineIndex(a);
+        const auto bi = buildAdherencePolylineIndex(b);
+        CHECK(indexedPolylinesHaveForbiddenAdherenceForAudit(ai, bi, endpoint, tolerance) ==
+              polylinesHaveForbiddenAdherenceForAudit(a, b, endpoint, tolerance));
+    };
+    for (double tolerance : {0.0, 1e-4, 0.18}) {
+        for (double offset : {0.0, tolerance * 0.999, tolerance, tolerance * 1.001, 1.0}) {
+            std::vector<Vec2d> a, b;
+            for (int i = 0; i < 65; ++i) {
+                a.push_back(Vec2d(i * 0.25, 0));
+                b.push_back(Vec2d(i * 0.25 + 0.01, offset));
+            }
+            check(a, b, 0.15, tolerance);
+            std::reverse(b.begin(), b.end());
+            check(a, b, 0.15, tolerance);
+        }
+    }
+    check({}, {Vec2d(0, 0), Vec2d(1, 0)}, 0.15, 1e-4);
+    check({Vec2d(0, 0), Vec2d(0, 0)}, {Vec2d(0, 0), Vec2d(1, 0)}, 0.15, 1e-4);
+    check({Vec2d(0, 0), Vec2d(0.1, 0)}, {Vec2d(0, 0), Vec2d(0.1, 0)}, 0.15, 1e-4);
+    std::mt19937 random(3457);
+    std::uniform_real_distribution<double> step(-1.0, 1.0);
+    for (int trial = 0; trial < 300; ++trial) {
+        std::vector<Vec2d> a, b;
+        Vec2d p(step(random), step(random));
+        for (int i = 0; i < 65; ++i) {
+            p += Vec2d(0.3 + step(random), step(random));
+            a.push_back(p);
+            b.push_back(p + Vec2d(step(random), step(random)) * (trial % 2 ? 1e-4 : 1.0));
+        }
+        if (trial % 3 == 0) b[20] = b[19];
+        if (trial % 5 == 0) std::reverse(b.begin(), b.end());
+        for (double tolerance : {1e-4, 0.18}) {
+            check(a, b, 0.15, tolerance);
+            check(b, a, 0.15, tolerance);
+        }
+    }
+}
+
+TEST_CASE("Self intersection boxes preserve the original tolerance and all sampled pairs",
+          "[perf_cache][shape][self_intersection]") {
+    // 独立保留原40点双循环；跨尺度、近共线、重复控制点和多段曲线
+    // 逐项比较，不能通过包围盒缩小原segmentsIntersect的共线容差。
+    const auto original = [](const BezierCurve& curve, double ep) {
+        const auto pts = curve.sample(40);
+        for (std::size_t i = 0; i + 1 < pts.size(); ++i)
+            for (std::size_t j = i + 2; j + 1 < pts.size(); ++j) {
+                if (i == 0 && j + 1 == pts.size() - 1) continue;
+                Vec2d hit;
+                if (segmentsIntersect(pts[i], pts[i + 1], pts[j], pts[j + 1], &hit) &&
+                    std::min((hit - pts.front()).norm(), (hit - pts.back()).norm()) > ep)
+                    return true;
+            }
+        return false;
+    };
+    std::mt19937 rng(92671);
+    std::uniform_real_distribution<double> coordinate(-10.0, 10.0);
+    for (double scale : {1e-10, 1e-6, 1.0, 1e6})
+        for (int trial = 0; trial < 160; ++trial) {
+            BezierCurve curve;
+            for (int n = 0; n < 1 + trial % 3; ++n) {
+                BezierSegment segment;
+                for (auto& point : segment.ctrl)
+                    point = scale * Vec2d(coordinate(rng), coordinate(rng));
+                if (trial % 5 == 0)
+                    for (auto& point : segment.ctrl) point.y() *= 1e-10;
+                if (trial % 7 == 0) segment.ctrl[2] = segment.ctrl[1];
+                if (!curve.empty()) segment.ctrl[0] = curve.segs.back().ctrl[3];
+                curve.segs.push_back(segment);
+            }
+            for (double ep : {0.0, 0.15, 1.0}) {
+                INFO("scale=" << scale << " trial=" << trial << " endpoint=" << ep);
+                CHECK(curveSelfIntersectsBusiness(curve, ep) == original(curve, ep));
+            }
+        }
 }

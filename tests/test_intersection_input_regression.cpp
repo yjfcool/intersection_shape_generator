@@ -3,6 +3,8 @@
 #include "constraints/infeasibility_detector.h"
 #include "constraints/boundary_safety.h"
 #include "constraints/fence_check.h"
+#include "constraints/shape_constraint.h"
+#include "constraints/constraint_evaluator.h"
 #include "constraints/cluster_order.h"
 #include "curve/curve_utils.h"
 #include "generation/uturn_shape.h"
@@ -11,6 +13,8 @@
 #include "initialization/ordinary_curve_initializer.h"
 #include "intersection_shape_generator.h"
 #include "io/iodata_json.h"
+#include "generation/ordered_fan_initializer.h"
+#include "constraints/lane_mouth_constraint.h"
 #include "optimizer/sdf_field.h"
 #include "preprocessing/uturn_family_builder.h"
 #include "toolkits/toolkits.h"
@@ -32,6 +36,21 @@ static std::unordered_map<ConnId, const ConnectivityCurve*> curveMap(const Inter
     for (const auto& cc : output.connectivity_curves)
         curves[cc.id] = &cc;
     return curves;
+}
+
+// 以最终业务分流结果重建机动审计场景，包含非机动骨干预检失败后回退的连接。
+// 直接重跑初筛会遗漏这些成员及其跨入口/出口约束边。
+static IntersectionInput effectiveMotorInputForTest(
+    const IntersectionInput& original, const IntersectionOutput& output) {
+    auto input = InputNormalizer(original);
+    const auto curves = curveMap(output);
+    input.connectivities.erase(std::remove_if(input.connectivities.begin(),
+        input.connectivities.end(), [&](const Connectivity& conn) {
+            const auto it = curves.find(conn.id);
+            return it == curves.end() || it->second->motor_logic != MotorLogicType::MotorLogic;
+        }), input.connectivities.end());
+    ConnectivityDirectionNormalizer(input, ConnectivityDirectionConfig());
+    return input;
 }
 
 static const Connectivity* findConnectivity(const IntersectionInput& input, const ConnId& id);
@@ -1224,6 +1243,200 @@ static bool curveRawIntersectsRoadEdgeForTest(
     return false;
 }
 
+TEST_CASE("110004764 declared right turns keep safe centerward cubics eligible",
+          "[regression][declared_turn][boundary][obstacle][shape]") {
+    IntersectionInput input = InputNormalizer(ConnectivityMotorLogicFilter(
+        loadInputOrSkip(std::string(PROJECT_ROOT_DIR) +
+                        "/datas/216784982_110004764.json"), true));
+    ConnectivityDirectionNormalizer(input, ConnectivityDirectionConfig());
+    struct TurnCase { const char* id; double entry_handle; double exit_handle; };
+    const TurnCase cases[] = {
+        {"20", 0.28, 0.58}, {"21", 0.30, 0.88},
+        // 几何首尾方向虽接近反向，输入仍声明右转；这些把手来自
+        // 右转普通形态的安全候选池，不能走 U-turn 规则或结构性交叉豁免。
+        {"61", 0.06, 0.88}, {"62", 0.30, 1.00}};
+    for (const auto& turn : cases) {
+        INFO("declared right turn " << turn.id);
+        const Connectivity* original = findConnectivity(input, turn.id);
+        REQUIRE(original);
+        REQUIRE(original->turn_type == ConnTurnType::TurnRight);
+        Connectivity connection = *original;
+        const auto entry = input.entryPtDir(connection.entry_lane_id);
+        const auto exit = input.exitPtDir(connection.exit_lane_id);
+        const double length = (exit.first - entry.first).norm();
+        // 来自实际20/21的有限把手扫描；入口近似沿弦，声明右转仍使用转向门禁。
+        // 仅允许安全岛穿行，显式障碍、道路边缘、输入面和端点G1同时验收。
+        BezierCurve curve;
+        BezierSegment segment;
+        segment.ctrl = {{entry.first, entry.first + entry.second.normalized() * (turn.entry_handle * length),
+                         exit.first - exit.second.normalized() * (turn.exit_handle * length), exit.first}};
+        curve.segs.push_back(segment);
+        SDFField sdf;
+        sdf.build(input.area.geometry.bbox(), input.obstacles, 0.2,
+                  obstacleAvoidanceClearanceForMode(input.mode));
+        SceneContext scene(input);
+        scene.bindSdf(&sdf, nullptr);
+        auto context = CurveGenerationContextBuilder().build(
+            scene, connection, ConnectivityDirectionConfig().uturn_alignment_scope);
+        GenerationState state;
+        CHECK(evaluateOrdinaryShape(curve, context, state).state == ConstraintState::Satisfied);
+        CHECK(curveInsideFence(curve, input.area.geometry, 256));
+        const auto safety = curveBoundarySafetyForInput(curve, input, 256, 0.15);
+        CHECK_FALSE(safety.intersects);
+        CHECK_FALSE(safety.outside_road_edge);
+        const double clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+        const auto road = measureCurveRoadEdgeClearanceForAudit(
+            curve, input.boundaries, Boundary::Type::RoadEdge, clearance, 256);
+        CHECK(roadEdgeClearanceDeficit(road, clearance) <= kRoadEdgeClearanceRoundingTol);
+        CHECK_FALSE(curveIntersectsObstaclesForAudit(curve, input.obstacles));
+        for (const auto& point : curve.sampleByArcLength(256))
+            REQUIRE(sdf.queryWithGrad(point).first >= 0.0);
+        CHECK_FALSE(curveSelfIntersectsBusiness(curve, 0.15));
+        CHECK(curve.startTan().normalized().dot(entry.second.normalized()) > 0.999);
+        CHECK(curve.endTan().normalized().dot(exit.second.normalized()) > 0.999);
+        // 相同几何声明直行仍须拒绝，不能通过分类修正放宽直行横偏约束。
+        if (std::string(turn.id) == "20" || std::string(turn.id) == "21") {
+            connection.turn_type = ConnTurnType::Straight;
+            const auto straight_report = evaluateOrdinaryShape(curve, context, state);
+            CHECK(straight_report.state == ConstraintState::Violated);
+            CHECK(straight_report.id == "shape.ordinary.straight");
+        }
+    }
+}
+
+// 隔离与完整路口复用同一套门禁；完整场景另外检查所有族外受约束邻居。
+static void check110004764StraightFamily(bool full_scene) {
+    IntersectionInput input = loadInputOrSkip(
+        std::string(PROJECT_ROOT_DIR) + "/datas/216784982_110004764.json");
+    // 两种场景均保留完整道路边缘、障碍物和输入路口面；隔离场景仅裁剪连通。
+    // 此测试不以单段数量代替物理、同簇、G1及近直行形态验收。
+    if (!full_scene)
+        input.connectivities.erase(std::remove_if(
+            input.connectivities.begin(), input.connectivities.end(),
+            [](const Connectivity& conn) {
+                return conn.id != "56" && conn.id != "57" && conn.id != "58";
+            }), input.connectivities.end());
+    REQUIRE(input.connectivities.size() >= 3);
+    const auto start = std::chrono::steady_clock::now();
+    IntersectionShapeGenerator generator;
+    IntersectionOutput output;
+    REQUIRE(generator.generate(input, output));
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    INFO("straight family elapsed_ms=" << elapsed_ms);
+    CHECK(elapsed_ms < 15000.0);
+    const auto curves = curveMap(output);
+    REQUIRE(curves.size() == input.connectivities.size());
+    // 与顶层临时需求一致：安全岛不并入机动障碍，显式obstacles仍需完整验收。
+    // for (const auto& island : input.safety_islands)
+    //     input.obstacles.push_back(Obstacle{island.id, island.geometry});
+    SDFField sdf;
+    sdf.build(input.area.geometry.bbox(), input.obstacles, 0.2,
+              obstacleAvoidanceClearanceForMode(input.mode));
+    for (const ConnId& id : {ConnId("56"), ConnId("57"), ConnId("58")}) {
+        INFO("connection " << id);
+        REQUIRE(curves.count(id) == 1);
+        const auto& result = *curves.at(id);
+        REQUIRE(result.curve);
+        const BezierCurve& curve = *result.curve;
+        CHECK(result.status == CurveStatus::OK);
+        CHECK(curve.numSegments() <= 2);
+        CHECK(endpointG1Min(result, input) > 0.999);
+        CHECK_FALSE(curveSelfIntersectsBusiness(curve, 0.15));
+        CHECK(curveInsideFence(curve, input.area.geometry, 256));
+        const auto safety = curveBoundarySafetyForInput(curve, input, 256, 0.75);
+        CHECK_FALSE(safety.intersects);
+        CHECK_FALSE(safety.outside_road_edge);
+        const double clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+        const auto road = measureCurveRoadEdgeClearanceForAudit(
+            curve, input.boundaries, Boundary::Type::RoadEdge,
+            clearance, 256, kConnectionPointTolerance);
+        CHECK(roadEdgeClearanceDeficit(road, clearance) <= kRoadEdgeClearanceRoundingTol);
+        CHECK_FALSE(curveIntersectsObstaclesForAudit(curve, input.obstacles));
+        double min_sdf = std::numeric_limits<double>::infinity();
+        for (const auto& point : curve.sampleByArcLength(512))
+            min_sdf = std::min(min_sdf, sdf.queryWithGrad(point).first);
+        CHECK(min_sdf >= 0.0);
+        CHECK(arcChordRatioForTest(curve) < 1.01);
+        CHECK(curve.maxCurvature(128) <= 0.25);
+        for (std::size_t i = 1; i < curve.segs.size(); ++i)
+            CHECK(curve.segs[i - 1].evalDeriv1(1.0).normalized().dot(
+                curve.segs[i].evalDeriv1(0.0).normalized()) > 0.999);
+    }
+    CHECK(curves.at("56")->curve->numSegments() == 1);
+    // 58的两个G1把手均在弦的右侧，单段凸包无法向左绕过43100861。
+    const auto entry = input.entryPtDir(curves.at("58")->entry_lane_id);
+    const auto exit_ = input.exitPtDir(curves.at("58")->exit_lane_id);
+    const Vec2d chord_dir = (exit_.first - entry.first).normalized();
+    CHECK(cross2d(chord_dir, entry.second.normalized()) < 0.0);
+    CHECK(cross2d(chord_dir, -exit_.second.normalized()) < 0.0);
+    for (const auto& pair : {std::make_pair("56", "57"),
+                             std::make_pair("56", "58"),
+                             std::make_pair("57", "58")})
+        CHECK_FALSE(curvesIntersectBusiness(*curves.at(pair.first)->curve,
+                                           *curves.at(pair.second)->curve, 0.15));
+    // 与生产机动簇拓扑使用同一分流集合；非机动输出以polyline为准，
+    // 不属于机动Bezier同簇约束，也不能要求其兼容curve指针非空。
+    const IntersectionInput motor_input = ConnectivityMotorLogicFilter(input, true);
+    ClusterOrderSolver solver;
+    solver.build(motor_input.connectivities, motor_input.lanes,
+                 motor_input.lane_groups, motor_input.crosswalks);
+    const auto in_family = [full_scene](const ConnId& id) {
+        return id == "56" || id == "57" || id == "58" ||
+            (full_scene && (id == "20" || id == "21" ||
+                            id == "61" || id == "62"));
+    };
+    // 完整复验同步覆盖中心侧右转四条及其所有外部同簇邻居，避免仅修孤立候选。
+    if (full_scene) {
+        for (const ConnId& id : {ConnId("20"), ConnId("21"), ConnId("61"), ConnId("62")}) {
+            INFO("centerward connection " << id);
+            REQUIRE(curves.count(id) == 1);
+            REQUIRE(curves.at(id)->curve);
+            const auto& result = *curves.at(id);
+            const BezierCurve& curve = *result.curve;
+            CHECK(result.status == CurveStatus::OK);
+            CHECK(endpointG1Min(result, input) > 0.999);
+            CHECK_FALSE(curveSelfIntersectsBusiness(curve, 0.15));
+            CHECK(curveInsideFence(curve, input.area.geometry, 256));
+            const auto safety = curveBoundarySafetyForInput(curve, input, 256, 0.15);
+            CHECK_FALSE(safety.intersects);
+            CHECK_FALSE(safety.outside_road_edge);
+            const double clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+            const auto road = measureCurveRoadEdgeClearanceForAudit(
+                curve, input.boundaries, Boundary::Type::RoadEdge, clearance, 256);
+            CHECK(roadEdgeClearanceDeficit(road, clearance) <= kRoadEdgeClearanceRoundingTol);
+            CHECK_FALSE(curveIntersectsObstaclesForAudit(curve, input.obstacles));
+            double min_sdf = std::numeric_limits<double>::infinity();
+            for (const auto& point : curve.sampleByArcLength(256))
+                min_sdf = std::min(min_sdf, sdf.queryWithGrad(point).first);
+            CHECK(min_sdf >= 0.0);
+        }
+    }
+    for (const auto& pair : solver.pairs()) {
+        if ((!in_family(pair.id_a) && !in_family(pair.id_b)) ||
+            pair.exempt == CrossExemption::StructuralCross)
+            continue;
+        INFO("family neighbour " << pair.id_a << "|" << pair.id_b);
+        REQUIRE(curves.count(pair.id_a) == 1);
+        REQUIRE(curves.count(pair.id_b) == 1);
+        REQUIRE(curves.at(pair.id_a)->curve);
+        REQUIRE(curves.at(pair.id_b)->curve);
+        CHECK_FALSE(curvesIntersectBusiness(*curves.at(pair.id_a)->curve,
+            *curves.at(pair.id_b)->curve, 0.15));
+    }
+
+}
+
+TEST_CASE("110004764 shared-entry straights use the minimal safe cubic expressions",
+          "[regression][straight_family][boundary][obstacle][shape]") {
+    check110004764StraightFamily(false);
+}
+
+TEST_CASE("110004764 full intersection keeps straight and centerward families safe and separated",
+          "[regression][straight_family_full][boundary][obstacle][shape][cluster]") {
+    check110004764StraightFamily(true);
+}
+
 TEST_CASE("110003285 straight 68 avoids edge 43109990", "[regression][boundary][110003285]") {
     const std::string path = std::string(PROJECT_ROOT_DIR) + "/datas/110003285.json";
     IntersectionInput input = loadInputOrSkip(path);
@@ -1291,11 +1504,17 @@ TEST_CASE("110003285 straight 65 uses the constrained two-segment solution",
         CHECK(curves.at(id)->violation.max_fence_overflow <= 0.05);
     }
 
-    // 严格 RoadEdge 清距下，65 的自然单段表达没有可行解；它必须使用
-    // 统一验收过的两段 G1 waypoint。64 是同入口的配套直行，也需参与原子闭包，
-    // 否则 65 的两段候选会把原有单段 64 推入同簇相交。
+    // 配对审计先于段数REQUIRE，预算耗尽时即使65仍为单段，也必须明确
+    // 报告51|65交叉/精确贴合；不能因段数断言提前退出而漏掉真实硬违规。
+    INFO("51|65 must be clear under the final 0.15m endpoint tolerance");
+    CHECK_FALSE(curvesIntersectBusiness(
+        *curves.at("51")->curve, *curves.at("65")->curve, 0.15));
+    CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(
+        *curves.at("51")->curve, *curves.at("65")->curve, 0.15, 1e-4));
+
+    // 当前受约束解中65使用两段G1 waypoint；64同样参与原子闭包，但不
+    // 固定其段数。用户确认64的合法单段可以保留，仍验形态、净距及配对。
     REQUIRE(curves.at("65")->curve->numSegments() == 2);
-    REQUIRE(curves.at("64")->curve->numSegments() == 2);
     CHECK(curves.at("19")->curve->numSegments() == 1);
     for (const ConnId& id : {ConnId("64"), ConnId("65")}) {
         const BezierCurve& straight = *curves.at(id)->curve;
@@ -1303,19 +1522,20 @@ TEST_CASE("110003285 straight 65 uses the constrained two-segment solution",
              << arcChordRatioForTest(straight)
              << " lateral/chord="
              << maxLateralChordDeviationRatioForTest(straight)
-             << " waypoint_fraction="
-             << waypointChordFractionForTest(straight)
-             << " first_lateral/chord="
-             << firstSegmentLateralChordDeviationRatioForTest(straight)
              << " max_kappa=" << straight.maxCurvature(40));
-        // 这些阈值与生成器的两段近直行形态门禁一致，防止只满足段数而
+        // 通用近直行阈值同时检查单段/多段，防止只满足段数而
         // 通过过度绕行、横向折偏或异常曲率掩盖同簇冲突。
         CHECK(arcChordRatioForTest(straight) <= 1.12);
         CHECK(maxLateralChordDeviationRatioForTest(straight) <= 0.12);
-        // 近直行必须先沿总弦线前进，再用尾段完成 RoadEdge 避让；禁止
-        // 首段先向侧方拱出、尾段再拉回的视觉不平滑表达。
-        CHECK(waypointChordFractionForTest(straight) >= 0.30);
-        CHECK(firstSegmentLateralChordDeviationRatioForTest(straight) <= 0.05);
+        // 两段近直行先沿总弦线前进，再用尾段完成RoadEdge避让；单段
+        // 没有中间接点，不使用两段专用的接点/首段横偏指标。
+        if (straight.numSegments() == 2) {
+            INFO("waypoint_fraction=" << waypointChordFractionForTest(straight)
+                 << " first_lateral/chord="
+                 << firstSegmentLateralChordDeviationRatioForTest(straight));
+            CHECK(waypointChordFractionForTest(straight) >= 0.30);
+            CHECK(firstSegmentLateralChordDeviationRatioForTest(straight) <= 0.05);
+        }
         CHECK(straight.maxCurvature(40) <= 0.25);
         CHECK_FALSE(hasCurvatureSignFlipForTest(straight));
     }
@@ -4199,10 +4419,17 @@ TEST_CASE("100000643 preserves non-obstacle fixed connectivity geometry", "[regr
     const std::string path = std::string(PROJECT_ROOT_DIR) + "/datas/100000643.json";
     IntersectionInput input = loadInputOrSkip(path);
 
+    // 原数据未声明fixed_shape；显式置1分别覆盖安全形态保留、穿障形态撤销保护。
+    // 两种情况都不能再靠geometry非空隐式获得固定资格。
+    for (auto& connection : input.connectivities)
+        if (connection.id == "83" || connection.id == "90") connection.fixed_shape = true;
+
     const Connectivity* c83 = findConnectivity(input, "83");
     const Connectivity* c90 = findConnectivity(input, "90");
     REQUIRE(c83);
     REQUIRE(c90);
+    REQUIRE(c83->fixed_shape);
+    REQUIRE(c90->fixed_shape);
     REQUIRE(c83->geometry.points.size() == 2);
     REQUIRE(c90->geometry.points.size() == 2);
 
@@ -4213,6 +4440,7 @@ TEST_CASE("100000643 preserves non-obstacle fixed connectivity geometry", "[regr
     auto curves = curveMap(output);
     REQUIRE(curves.count("83") == 1);
     REQUIRE(curves["83"]->curve);
+    CHECK(curves["83"]->fixed_shape);
     REQUIRE(curves["83"]->geometry.points.size() == c83->geometry.points.size());
     for (size_t i = 0; i < c83->geometry.points.size(); ++i)
         CHECK((curves["83"]->geometry.points[i] - c83->geometry.points[i]).norm() < 1e-8);
@@ -4227,6 +4455,7 @@ TEST_CASE("100000643 preserves non-obstacle fixed connectivity geometry", "[regr
 
     REQUIRE(curves.count("90") == 1);
     REQUIRE(curves["90"]->curve);
+    CHECK_FALSE(curves["90"]->fixed_shape);
     CHECK(minSDFAlongCurve(*curves["90"]->curve, hard_sdf, 80) >= -0.05);
 }
 
@@ -5214,20 +5443,20 @@ TEST_CASE("110003285 left-turn fan repairs never cut through the near-straight 7
                     clearance, 128, kConnectionPointTolerance);
             REQUIRE(measure.valid);
             INFO("known 80 RoadEdge residual min=" << measure.minimum
+                 << " threshold=" << measure.required_clearance
                  << " deficit=" << measure.deficit
-                 << " forced_by_endpoint="
-                 << roadEdgeClearanceForcedByEndpoint(measure, clearance));
+                 << " start_distance=" << measure.start_distance
+                 << " end_distance=" << measure.end_distance);
             CHECK((cc.violation.reason.empty() ||
                    cc.violation.reason == "curve violates RoadEdge clearance"));
             if (cc.violation.reason.empty()) {
-                CHECK(measure.minimum >= clearance -
+                CHECK(measure.minimum >= measure.required_clearance -
                       kRoadEdgeClearanceRoundingTol);
                 CHECK(measure.deficit <= kRoadEdgeClearanceRoundingTol);
             } else {
-                CHECK(measure.minimum < clearance -
+                CHECK(measure.minimum < measure.required_clearance -
                       kRoadEdgeClearanceRoundingTol);
                 CHECK(measure.deficit > kRoadEdgeClearanceRoundingTol);
-                CHECK_FALSE(roadEdgeClearanceForcedByEndpoint(measure, clearance));
             }
         } else {
             CHECK(cc.violation.reason.empty());
@@ -5951,53 +6180,26 @@ TEST_CASE("short-tail lanes are not mistaken for cross-arm lanes",
     CHECK(std::abs(naive - before) < 1e-6);
 }
 
-// 连接点强制的 RoadEdge 净距亏欠：判据本身 + 真实数据上的落地效果。
-// 见 `src/constraints/road_edge_clearance.h`。核心是不许把 1-Lipschitz 上界当成可达性
-// 保证——那会让判据比文档描述的更严，把唯一合法的单段三次曲线逼成绕行两段。
-TEST_CASE("endpoint-forced road-edge clearance floor uses the tangent ray, not Lipschitz",
+// mode=2 默认使用 1m RoadEdge 净距；当任一连接点自身更近时，整条曲线统一使用
+// “较近端点距离 - 0.1m”，不再按端点邻域单独豁免。
+TEST_CASE("road-edge clearance threshold follows the nearest connection endpoint",
           "[regression][road_edge_clearance]") {
-    const double clearance = 1.0;
+    CHECK(roadEdgeClearanceForEndpoints(1.0, 1.20, 1.10) == 1.0);
+    CHECK(roadEdgeClearanceForEndpoints(1.0, 1.00, 0.95) == 0.85);
+    CHECK(roadEdgeClearanceForEndpoints(1.0, 0.9521, 1.40) == 0.8521);
+    CHECK(roadEdgeClearanceForEndpoints(1.0, 0.05, 0.80) == 0.0);
+    CHECK(roadEdgeClearanceForEndpoints(0.9, 0.50, 0.60) == 0.9);
+    CHECK(roadEdgeClearanceForEndpoints(0.0, 0.50, 0.60) == 0.0);
 
-    // 影响区内：下限就是"沿端点切向直行"的净距，全额要求不可达时不许按全额判。
-    CHECK(roadEdgeClearanceNeedsFloor(0.10));
-    CHECK(roadEdgeClearanceFloor(clearance, 0.10, 0.96) == 0.96);
-    // 端点自身欠 0.048m、采样点离端点 0.10m：`0.952+0.10 >= 1.0` 只说明距离函数允许恢复，
-    // 并不表示曲线做得到（切向近乎平行于路缘时只能按 s·sinθ 恢复）。
-    CHECK(roadEdgeClearanceFloor(clearance, 0.10, 0.9573) < clearance);
-    // 影响区外恢复全额要求，否则与路缘长距离平行的曲线会被整条豁免。
-    CHECK_FALSE(roadEdgeClearanceNeedsFloor(kRoadEdgeClearanceEndpointSpan + 0.01));
-    CHECK(roadEdgeClearanceFloor(clearance, kRoadEdgeClearanceEndpointSpan + 0.01, 0.90) ==
-          clearance);
-    // 调用方没算参考射线时按全额判定，保持保守。
-    CHECK(roadEdgeClearanceFloor(clearance, 0.10, -1.0) == clearance);
-    // 参考射线本身已满足全额时不放水。
-    CHECK(roadEdgeClearanceFloor(clearance, 0.10, 1.30) == clearance);
-
-    RoadEdgeClearanceMeasure forced;
-    forced.valid = true;
-    forced.minimum = 0.9521;          // 净距不足
-    forced.deficit = 0.0;             // 但逐点都不低于切向直行的可达下限
-    CHECK(roadEdgeClearanceDeficit(forced, clearance) == 0.0);
-    CHECK(roadEdgeClearanceForcedByEndpoint(forced, clearance));
-
-    RoadEdgeClearanceMeasure blamed = forced;
-    blamed.deficit = 0.05;            // 曲线自己贴过去的那部分照常判违规
-    CHECK(roadEdgeClearanceDeficit(blamed, clearance) == 0.05);
-    CHECK_FALSE(roadEdgeClearanceForcedByEndpoint(blamed, clearance));
-
-    RoadEdgeClearanceMeasure clean = forced;
-    clean.minimum = 1.20;             // 净距充足时既不违规也不需要豁免
-    CHECK_FALSE(roadEdgeClearanceForcedByEndpoint(clean, clearance));
-
-    RoadEdgeClearanceMeasure empty;    // 无有效采样：不判违规也不豁免
-    CHECK(roadEdgeClearanceDeficit(empty, clearance) == 0.0);
-    CHECK_FALSE(roadEdgeClearanceForcedByEndpoint(empty, clearance));
-    // 无净距要求时判据整体关闭。
-    CHECK(roadEdgeClearanceDeficit(blamed, 0.0) == 0.0);
-    CHECK_FALSE(roadEdgeClearanceForcedByEndpoint(forced, 0.0));
+    RoadEdgeClearanceMeasure measure;
+    measure.valid = true;
+    measure.deficit = 0.04;
+    CHECK(roadEdgeClearanceDeficit(measure, 1.0) == 0.04);
+    CHECK(roadEdgeClearanceDeficit(measure, 0.0) == 0.0);
+    CHECK(roadEdgeClearanceDeficit(RoadEdgeClearanceMeasure{}, 1.0) == 0.0);
 }
 
-TEST_CASE("110000741-u exit connection point inside the clearance keeps single cubics",
+TEST_CASE("110000741-u endpoint proximity lowers the non-endpoint road-edge threshold",
           "[regression][road_edge_clearance]") {
     const std::string path = std::string(PROJECT_ROOT_DIR) + "/datas/110000741-u.json";
     const IntersectionInput input = loadInputOrSkip(path);
@@ -6011,9 +6213,7 @@ TEST_CASE("110000741-u exit connection point inside the clearance keeps single c
     REQUIRE(generator.generate(input, output));
     const std::unordered_map<ConnId, const ConnectivityCurve*> curves = curveMap(output);
 
-    // 出口连接点 43102472 自身距 RoadEdge 仅 0.9521m < 1.0m：端点位置由输入固定、端点切向
-    // 被 G1 锁死，这笔亏欠任何曲线都还不掉。硬门若不豁免，生成侧会放弃合法单段三次曲线、
-    // 升级成两段绕行（实测 maxk 2.10、随后被形态审计判违规并与同簇 24 相交）。
+    // 出口连接点 43102472 自身距 RoadEdge 约 0.9521m，因此整条曲线采用约 0.8521m 阈值。
     for (const ConnId& id : {ConnId("5"), ConnId("24")}) {
         const auto it = curves.find(id);
         REQUIRE(it != curves.end());
@@ -6027,75 +6227,59 @@ TEST_CASE("110000741-u exit connection point inside the clearance keeps single c
             kConnectionPointTolerance);
         REQUIRE(measure.valid);
         INFO("conn " << id << " min=" << measure.minimum
+                     << " threshold=" << measure.required_clearance
                      << " deficit=" << measure.deficit
+                     << " start_distance=" << measure.start_distance
                      << " end_distance=" << measure.end_distance);
-        CHECK(measure.end_distance < clearance);          // 亏欠确实来自连接点
+        CHECK(measure.required_clearance == roadEdgeClearanceForEndpoints(
+                  clearance, measure.start_distance, measure.end_distance));
+        CHECK(measure.required_clearance < clearance);
         CHECK(measure.deficit <= kRoadEdgeClearanceRoundingTol);
-        CHECK(roadEdgeClearanceForcedByEndpoint(measure, clearance));
     }
 
-    // 豁免只针对端点强制的那一段。用合成场景把两个分支都钉死：路缘取 y=0 的直线，
-    // 净距要求 1.0m。
-    auto roadEdgeLine = [](std::vector<Vec3d> pts) {
-        Boundary b;
-        b.id = "edge";
-        b.type = Boundary::Type::RoadEdge;
-        b.geometry.points = std::move(pts);
-        return std::vector<Boundary>{b};
+    // 动态阈值应用到曲线全程：远离端点的中段也必须达到 0.85m。
+    Boundary edge;
+    edge.id = "edge";
+    edge.type = Boundary::Type::RoadEdge;
+    edge.geometry.points = {Vec3d(-5, 0, 0), Vec3d(25, 0, 0)};
+    const std::vector<Boundary> flat{edge};
+
+    auto cubic = [](double endpoint_y, double handle_y) {
+        BezierCurve curve;
+        BezierSegment seg;
+        seg.ctrl[0] = Vec2d(0.0, endpoint_y);
+        seg.ctrl[1] = Vec2d(3.0, handle_y);
+        seg.ctrl[2] = Vec2d(7.0, handle_y);
+        seg.ctrl[3] = Vec2d(10.0, endpoint_y);
+        curve.segs.push_back(seg);
+        return curve;
     };
-    const std::vector<Boundary> flat =
-        roadEdgeLine({Vec3d(-5, 0, 0), Vec3d(25, 0, 0)});
+    const RoadEdgeClearanceMeasure within_threshold =
+        measureCurveRoadEdgeClearanceForAudit(
+            cubic(0.95, 0.90), flat, Boundary::Type::RoadEdge, clearance, 128,
+            kConnectionPointTolerance);
+    REQUIRE(within_threshold.valid);
+    CHECK(within_threshold.required_clearance == 0.85);
+    CHECK(within_threshold.minimum < clearance);
+    CHECK(within_threshold.minimum >= within_threshold.required_clearance);
+    CHECK(within_threshold.deficit == 0.0);
 
-    // 一、端点欠 0.05m 且切向平行于路缘：影响区内还不掉，记豁免不记违规。出了影响区
-    // 只需横向让出几厘米，这条曲线在 0.31m 处就已回到 1.0m 以上。
-    BezierCurve parallel_start;
-    {
-        BezierSegment seg;
-        seg.ctrl[0] = Vec2d(0.0, 0.95);
-        seg.ctrl[1] = Vec2d(0.5, 0.95);
-        seg.ctrl[2] = Vec2d(1.0, 1.60);
-        seg.ctrl[3] = Vec2d(3.0, 2.20);
-        parallel_start.segs.push_back(seg);
-    }
-    const RoadEdgeClearanceMeasure forced_case = measureCurveRoadEdgeClearanceForAudit(
-        parallel_start, flat, Boundary::Type::RoadEdge, clearance, 128,
+    const RoadEdgeClearanceMeasure below_threshold = measureCurveRoadEdgeClearanceForAudit(
+        cubic(0.95, 0.60), flat, Boundary::Type::RoadEdge, clearance, 128,
         kConnectionPointTolerance);
-    REQUIRE(forced_case.valid);
-    INFO("parallel_start min=" << forced_case.minimum
-                               << " deficit=" << forced_case.deficit);
-    CHECK(forced_case.minimum < clearance);
-    CHECK(forced_case.deficit <= kRoadEdgeClearanceRoundingTol);
-    CHECK(roadEdgeClearanceForcedByEndpoint(forced_case, clearance));
-
-    // 二、两端净距充裕、中段自己贴过去：远离端点，按全额判定，必须计违规。
-    BezierCurve dipping;
-    {
-        BezierSegment seg;
-        seg.ctrl[0] = Vec2d(0.0, 2.00);
-        seg.ctrl[1] = Vec2d(3.0, 0.20);
-        seg.ctrl[2] = Vec2d(7.0, 0.20);
-        seg.ctrl[3] = Vec2d(10.0, 2.00);
-        dipping.segs.push_back(seg);
-    }
-    const RoadEdgeClearanceMeasure blamed_case = measureCurveRoadEdgeClearanceForAudit(
-        dipping, flat, Boundary::Type::RoadEdge, clearance, 128,
-        kConnectionPointTolerance);
-    REQUIRE(blamed_case.valid);
-    INFO("dipping min=" << blamed_case.minimum << " deficit=" << blamed_case.deficit
-                        << " @ (" << blamed_case.deficit_location.x() << ","
-                        << blamed_case.deficit_location.y() << ")");
-    CHECK(blamed_case.minimum < clearance);
-    CHECK(blamed_case.deficit > 0.10);
-    CHECK_FALSE(roadEdgeClearanceForcedByEndpoint(blamed_case, clearance));
-    // 违规位置应落在中段，而不是端点邻域。
-    CHECK(blamed_case.deficit_location.x() > 1.0);
-    CHECK(blamed_case.deficit_location.x() < 9.0);
+    REQUIRE(below_threshold.valid);
+    INFO("dynamic threshold=" << below_threshold.required_clearance
+         << " minimum=" << below_threshold.minimum
+         << " deficit=" << below_threshold.deficit);
+    CHECK(below_threshold.required_clearance == 0.85);
+    CHECK(below_threshold.deficit > 0.05);
+    CHECK(below_threshold.deficit_location.x() > 1.0);
+    CHECK(below_threshold.deficit_location.x() < 9.0);
 }
 
-TEST_CASE("clearance exemption expires outside the endpoint span",
+TEST_CASE("dynamic road-edge clearance is enforced beyond the endpoint neighborhood",
           "[regression][road_edge_clearance]") {
-    // 影响区上限的意义：与路缘平行、净距略欠的曲线不许被整条豁免。同一条 0.95m 平行线，
-    // 只要在影响区外还没爬回净距要求，就必须计违规——横向让出 5cm 是任何曲线都做得到的。
+    // 动态阈值由首尾端点确定，并适用于所有内部位置，与采样点离端点的距离无关。
     const double clearance = 1.0;
     Boundary edge;
     edge.id = "edge";
@@ -6107,9 +6291,9 @@ TEST_CASE("clearance exemption expires outside the endpoint span",
     {
         BezierSegment seg;
         seg.ctrl[0] = Vec2d(0.0, 0.95);
-        seg.ctrl[1] = Vec2d(3.0, 0.95);   // 手柄拉长到 3m：出了影响区还贴着路缘
-        seg.ctrl[2] = Vec2d(7.0, 2.00);
-        seg.ctrl[3] = Vec2d(10.0, 2.00);
+        seg.ctrl[1] = Vec2d(3.0, 0.80);
+        seg.ctrl[2] = Vec2d(7.0, 0.80);
+        seg.ctrl[3] = Vec2d(10.0, 0.95);
         lazy.segs.push_back(seg);
     }
     const RoadEdgeClearanceMeasure measure = measureCurveRoadEdgeClearanceForAudit(
@@ -6118,9 +6302,9 @@ TEST_CASE("clearance exemption expires outside the endpoint span",
     REQUIRE(measure.valid);
     INFO("lazy min=" << measure.minimum << " deficit=" << measure.deficit
                      << " @x=" << measure.deficit_location.x());
+    CHECK(measure.required_clearance == 0.85);
     CHECK(measure.deficit > kRoadEdgeClearanceRoundingTol);
-    CHECK_FALSE(roadEdgeClearanceForcedByEndpoint(measure, clearance));
-    CHECK(measure.deficit_location.x() > kRoadEdgeClearanceEndpointSpan);
+    CHECK(measure.deficit_location.x() > 1.0);
 }
 
 // ── 闭包"先窄后宽"升级重试 ──────────────────────────────────────────────
@@ -6184,4 +6368,753 @@ TEST_CASE("110003285 keeps the narrow-closure solution for entry:43103892",
     INFO("同簇非端点相交 24|14");
     CHECK_FALSE(curvesIntersectBusiness(
         *curves["24"]->curve, *curves["14"]->curve, 1.5));
+}
+
+// 临时产品规则：安全岛保留在输入拓扑中，但不转成机动障碍；显式障碍仍是硬约束。
+TEST_CASE("motor temporarily passes safety islands while explicit obstacles remain hard",
+          "[regression][motor_island_policy][obstacle][fence]") {
+    IntersectionInput input; input.id="motor-island-policy"; input.mode=2;
+    input.area.geometry.outer={Vec3d(-5,-5),Vec3d(25,-5),Vec3d(25,5),Vec3d(-5,5)};
+    Lane en; en.id="entry"; en.groupId="eg";
+    en.geometry.points={Vec3d(-4,0),Vec3d(0,0)};
+    Lane ex; ex.id="exit"; ex.groupId="xg";
+    ex.geometry.points={Vec3d(20,0),Vec3d(24,0)};
+    input.lanes={en,ex};
+    LaneGroup eg; eg.id="eg"; eg.role=GroupRole::Entry; eg.lanes={en.id};
+    LaneGroup xg; xg.id="xg"; xg.role=GroupRole::Exit; xg.lanes={ex.id};
+    input.lane_groups={eg,xg};
+    Connectivity conn; conn.id="through"; conn.entry_lane_id=en.id;
+    conn.exit_lane_id=ex.id; conn.turn_type=ConnTurnType::Straight;
+    conn.motor_lane=MotorLaneType::MotorLane;
+    input.connectivities.push_back(conn);
+    SafetyIsland island; island.id="temporary-passable";
+    island.geometry.outer={Vec3d(-1,-1),Vec3d(21,-1),Vec3d(21,1),Vec3d(-1,1)};
+    input.safety_islands.push_back(island);
+    IntersectionShapeGenerator gen;
+    IntersectionOutput output;
+    REQUIRE(gen.generate(input,output));
+    REQUIRE(output.connectivity_curves.size()==1);
+    const auto& result=output.connectivity_curves.front();
+    REQUIRE(result.curve);
+    CHECK(result.status==CurveStatus::OK);
+    CHECK(result.curve->numSegments()==1);
+    CHECK_FALSE(curveSelfIntersectsBusiness(*result.curve,0.15));
+    CHECK(curveIntersectsPolygonForAudit(*result.curve,island.geometry));
+    CHECK(curveInsideFence(*result.curve,input.area.geometry,128));
+    CHECK(endpointG1Min(result,input)>.999);
+    // 同一几何被显式声明成obstacle时，固定端点已在障碍内部，必须判不可行。
+    input.obstacles.push_back(Obstacle{"explicit-blocker",island.geometry});
+    IntersectionOutput blocked;
+    REQUIRE(gen.generate(input,blocked));
+    REQUIRE(blocked.connectivity_curves.size()==1);
+    CHECK(blocked.connectivity_curves.front().status==CurveStatus::Infeasible);
+    // 端点已落入障碍时由拓扑预检查返回，不存在可供量测侵入量的曲线。
+    // 候选短路不能把这一不可行结果变成成功或丢失失败原因。
+    CHECK_FALSE(blocked.connectivity_curves.front().curve);
+    CHECK(blocked.connectivity_curves.front().violation.type==
+          ViolationInfo::InfeasibilityType::TopologicalBlock);
+    CHECK_FALSE(blocked.connectivity_curves.front().violation.reason.empty());
+    CHECK(input.safety_islands.size()==1);
+}
+
+TEST_CASE("216784982 motor joint solution satisfies the complete constraint graph",
+          "[regression][motor_joint_full][boundary][obstacle][shape][cluster]") {
+    // 用完整生产分流和方向归一化检查所有机动挂接，避免只验收举例成员。
+    auto original = loadInputOrSkip(std::string(PROJECT_ROOT_DIR) +
+                                   "/datas/216784982_110004764.json");
+    IntersectionOutput output;
+    IntersectionShapeGenerator generator;
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(original, output));
+    const double elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    INFO("complete intersection elapsed_ms=" << elapsed);
+    CHECK(elapsed < 15000.0);
+    auto input = effectiveMotorInputForTest(original, output);
+    ClusterOrderSolver solver;
+    solver.build(input.connectivities, input.lanes, input.lane_groups, input.crosswalks);
+    const auto topology = solver.topology();
+    SDFField sdf;
+    sdf.build(input.area.geometry.bbox(), input.obstacles, 0.2,
+              obstacleAvoidanceClearanceForMode(input.mode));
+    SceneContext scene(input);
+    scene.bindSdf(&sdf);
+    scene.bindClusterTopology(&topology);
+    const auto curves = curveMap(output);
+    // 22/106右侧途经其它车道组，完整生产调度必须唯一输出为非机动；下方继续验收最终机动集合的全部联合约束。
+    CHECK(output.connectivity_curves.size() == original.connectivities.size());
+    for (const auto* id : {"22", "106"}) {
+        CHECK(std::count_if(output.connectivity_curves.begin(), output.connectivity_curves.end(),
+            [id](const ConnectivityCurve& curve) { return curve.id == id; }) == 1);
+        REQUIRE(curves.count(id));
+        CHECK(curves.at(id)->motor_logic == MotorLogicType::NonMotorLogic);
+        CHECK(curves.at(id)->geometry.points.size() > 2);
+    }
+
+    GenerationState state;
+    for (const auto& conn : input.connectivities) {
+        REQUIRE(curves.count(conn.id));
+        REQUIRE(curves.at(conn.id)->curve);
+        state.accepted_curves[conn.id] = *curves.at(conn.id)->curve;
+    }
+    for (const auto& conn : input.connectivities) {
+        INFO("motor connection " << conn.id);
+        const auto& curve = state.accepted_curves.at(conn.id);
+        auto context = CurveGenerationContextBuilder().build(scene, conn,
+            ConnectivityDirectionConfig().uturn_alignment_scope, &solver);
+        context.profile.samples = 256;
+        context.profile.check_cluster = false;  // 下面逐对检查，避免同一配对重复验收。
+        context.profile.check_g1 = true;
+        context.profile.check_ordinary_shape = !context.uturn_family.geometric_uturn;
+        context.profile.check_uturn_shape = context.uturn_family.geometric_uturn;
+        context.profile.check_crosswalk = context.uturn_family.geometric_uturn;
+        const auto report = ConstraintEvaluator().evaluate(curve, context, state);
+        for (const auto& result : report.results) {
+            INFO(result.id << ": " << result.reason << " amount=" << result.violation);
+            CHECK(result.state != ConstraintState::Violated);
+        }
+        CHECK(curve.startTan().normalized().dot(context.entry.second.normalized()) > 0.999);
+        CHECK(curve.endTan().normalized().dot(context.exit.second.normalized()) > 0.999);
+        for (std::size_t i = 1; i < curve.segs.size(); ++i) {
+            CHECK((curve.segs[i - 1].ctrl[3] - curve.segs[i].ctrl[0]).norm() < 1e-8);
+            CHECK(curve.segs[i - 1].evalDeriv1(1).normalized().dot(
+                curve.segs[i].evalDeriv1(0).normalized()) > 0.999);
+        }
+    }
+    for (const auto& pair : topology.pairs) {
+        INFO("motor pair " << pair.id_a << "|" << pair.id_b);
+        const auto& a = state.accepted_curves.at(pair.id_a);
+        const auto& b = state.accepted_curves.at(pair.id_b);
+        if (pair.exempt != CrossExemption::StructuralCross)
+            CHECK_FALSE(curvesIntersectBusiness(a, b, 0.15));
+        CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(a, b, 0.15, 1e-4));
+    }
+}
+
+TEST_CASE("216919975 ordinary curves use capped single cubics with joint constraints and minimum representation",
+          "[regression][motor_single_cubic][216919975][shape][boundary][cluster]") {
+    const IntersectionInput original = loadInputOrSkip(
+        std::string(PROJECT_ROOT_DIR) + "/datas/216919975_100001191.json");
+    IntersectionOutput output;
+    IntersectionShapeGenerator generator;
+    const auto started = std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(original, output));
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+    INFO("complete intersection elapsed_ms=" << elapsed_ms);
+    CHECK(elapsed_ms < 15000.0);
+
+    auto input = effectiveMotorInputForTest(original, output);
+    REQUIRE(input.connectivities.size() == output.perf.motor_count);
+    ClusterOrderSolver solver;
+    solver.build(input.connectivities, input.lanes, input.lane_groups,
+                 input.crosswalks);
+    const auto topology = solver.topology();
+    SDFField sdf;
+    sdf.build(input.area.geometry.bbox(), input.obstacles, 0.2,
+              obstacleAvoidanceClearanceForMode(input.mode));
+    SceneContext scene(input);
+    scene.bindSdf(&sdf);
+    scene.bindClusterTopology(&topology);
+
+    const auto curves = curveMap(output);
+    REQUIRE(curves.size() == original.connectivities.size());
+    GenerationState state;
+    for (const auto& result : output.connectivity_curves) {
+        if (result.curve)
+            state.accepted_curves[result.id] = *result.curve;
+    }
+
+    ConstraintEvaluator evaluator;
+    std::size_t ordinary_count = 0;
+    std::size_t multisegment_count = 0;
+    for (const auto& conn : input.connectivities) {
+        const auto result_it = curves.find(conn.id);
+        REQUIRE(result_it != curves.end());
+        REQUIRE(result_it->second->curve);
+        INFO("final motor status " << conn.id << ": " << result_it->second->violation.reason);
+        CHECK(result_it->second->status == CurveStatus::OK);
+        if (geometricTurnTypeForTest(conn, input) == 'U') {
+            INFO("U-turn motor conn " << conn.id);
+            auto context = CurveGenerationContextBuilder().build(scene, conn,
+                ConnectivityDirectionConfig().uturn_alignment_scope, &solver);
+            context.profile.samples = 128;
+            context.profile.check_g1 = true;
+            context.profile.check_uturn_shape = true;
+            context.profile.check_crosswalk = true;
+            context.profile.check_cluster = true;
+            context.profile.allow_structural_cross = true;
+            context.profile.road_edge_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+            const auto report = evaluator.evaluate(*result_it->second->curve, context, state);
+            for (const auto& item : report.results) {
+                INFO(item.id << ": " << item.reason);
+                if (item.severity == ConstraintSeverity::Hard)
+                    CHECK(item.state != ConstraintState::Violated);
+            }
+            continue;
+        }
+        if (conn.fixed_shape) continue;
+
+        INFO("ordinary motor conn " << conn.id << " status="
+             << static_cast<int>(result_it->second->status)
+             << " reason=" << result_it->second->violation.reason);
+        if (!result_it->second->curve) {
+            CHECK_FALSE(result_it->second->violation.reason.empty());
+            continue;
+        }
+
+        ++ordinary_count;
+        const BezierCurve& curve = *result_it->second->curve;
+        auto context = CurveGenerationContextBuilder().build(
+            scene, conn, ConnectivityDirectionConfig().uturn_alignment_scope,
+            &solver);
+        context.profile.samples = 128;
+        context.profile.enforce_fence = !input.area.geometry.outer.empty();
+        context.profile.check_self_intersection = true;
+        context.profile.check_obstacle = true;
+        context.profile.check_boundary = true;
+        context.profile.check_g1 = true;
+        context.profile.check_ordinary_shape = true;
+        context.profile.check_cluster = false;
+        context.profile.road_edge_clearance =
+            roadEdgeAvoidanceClearanceForMode(input.mode);
+
+        const Vec2d chord = context.exit.first - context.entry.first;
+        REQUIRE(chord.norm() > 1e-8);
+        const Vec2d t0 = context.entry.second.norm() > 1e-8
+            ? context.entry.second.normalized() : chord.normalized();
+        const Vec2d t1 = context.exit.second.norm() > 1e-8
+            ? context.exit.second.normalized() : chord.normalized();
+        const OrdinarySingleCubicHandleBounds bounds =
+            ordinarySingleCubicHandleBounds(
+                context.entry.first, t0, context.exit.first, t1, true);
+        bool has_safe_single_replacement = false;
+        for (double start_fraction : {0.20, 1.0 / 3.0, 0.50, 2.0 / 3.0,
+                                      0.80, 1.0}) {
+            for (double end_fraction : {0.20, 1.0 / 3.0, 0.50, 2.0 / 3.0,
+                                        0.80, 1.0}) {
+                BezierSegment segment;
+                segment.ctrl[0] = context.entry.first;
+                segment.ctrl[1] = context.entry.first + bounds.start_dir *
+                    (start_fraction * bounds.start_max);
+                segment.ctrl[2] = context.exit.first - bounds.end_dir *
+                    (end_fraction * bounds.end_max);
+                segment.ctrl[3] = context.exit.first;
+                BezierCurve candidate;
+                candidate.segs.push_back(segment);
+                if (!ordinarySingleCubicControlsValid(
+                        candidate, context.entry.first, t0,
+                        context.exit.first, t1, 1e-5, true) ||
+                    curveSelfIntersectsBusiness(candidate, 1.0))
+                    continue;
+                const ConstraintReport report = evaluator.evaluate(
+                    candidate, context, state);
+                const bool has_hard_violation = std::any_of(
+                    report.results.begin(), report.results.end(),
+                    [](const ConstraintResult& item) {
+                        return item.severity == ConstraintSeverity::Hard &&
+                            item.state == ConstraintState::Violated;
+                    });
+                bool cluster_conflict = false;
+                if (!has_hard_violation)
+                    for (const auto& pair : topology.pairs) {
+                        ConnId sibling;
+                        if (pair.id_a == conn.id) sibling = pair.id_b;
+                        else if (pair.id_b == conn.id) sibling = pair.id_a;
+                        else continue;
+                        const auto other = state.accepted_curves.find(sibling);
+                        REQUIRE(other != state.accepted_curves.end());
+                        if (curvesHaveForbiddenAdherenceForAudit(candidate, other->second, 0.15, 1e-4) ||
+                            (pair.exempt != CrossExemption::StructuralCross &&
+                             curvesIntersectBusiness(candidate, other->second, 0.15))) {
+                            cluster_conflict = true;
+                            break;
+                        }
+                    }
+                if (!has_hard_violation && !cluster_conflict) {
+                    has_safe_single_replacement = true;
+                    break;
+                }
+            }
+            if (has_safe_single_replacement)
+                break;
+        }
+
+        INFO("segments=" << curve.numSegments() << " has_safe_single_replacement="
+             << has_safe_single_replacement);
+        // 表达收敛不能以破坏物理/形态约束换取；对实际输出执行与候选
+        // 相同的公共审计；同簇关系随后按完整拓扑逐对独立验收。
+        // 公共评估器也执行完整配对硬审计，验证其口径与下面的独立原始配对一致。
+        context.profile.check_cluster = true;
+        context.profile.allow_structural_cross = true;
+        const ConstraintReport actual_report = evaluator.evaluate(curve, context, state);
+        for (const auto& item : actual_report.results) {
+            INFO("constraint=" << item.id << " reason=" << item.reason);
+            if (item.severity == ConstraintSeverity::Hard)
+                CHECK(item.state != ConstraintState::Violated);
+        }
+        CHECK_FALSE(curveSelfIntersectsBusiness(curve, 1.0));
+        CHECK(curve.startTan().normalized().dot(t0) > 0.999);
+        CHECK(curve.endTan().normalized().dot(t1) > 0.999);
+        if (curve.numSegments() == 1) {
+            const auto& controls = curve.segs.front().ctrl;
+            INFO("single-cubic handles=" << (controls[1] - controls[0]).norm()
+                 << "/" << (controls[3] - controls[2]).norm()
+                 << " bounds=" << bounds.start_max << "/" << bounds.end_max
+                 << " intersection=" << bounds.has_direction_intersection);
+            CHECK(ordinarySingleCubicControlsValid(
+                curve, context.entry.first, t0, context.exit.first, t1,
+                1e-5, true));
+        } else {
+            ++multisegment_count;
+            CHECK_FALSE(has_safe_single_replacement);
+            for (std::size_t i = 1; i < curve.segs.size(); ++i) {
+                CHECK((curve.segs[i - 1].ctrl[3] -
+                       curve.segs[i].ctrl[0]).norm() < 1e-8);
+                CHECK(curve.segs[i - 1].evalDeriv1(1.0).normalized().dot(
+                    curve.segs[i].evalDeriv1(0.0).normalized()) > 0.999);
+            }
+        }
+    }
+    INFO("ordinary motor curves=" << ordinary_count
+         << " multisegment=" << multisegment_count);
+
+    for (const auto& pair : topology.pairs) {
+        if (pair.exempt == CrossExemption::StructuralCross)
+            continue;
+        const auto a = state.accepted_curves.find(pair.id_a);
+        const auto b = state.accepted_curves.find(pair.id_b);
+        if (a == state.accepted_curves.end() || b == state.accepted_curves.end())
+            continue;
+        const bool crossing = curvesIntersectBusiness(
+            a->second, b->second, 0.15);
+        const bool exact_overlap = curvesHaveForbiddenAdherenceForAudit(
+            a->second, b->second, 0.15, 1e-4);
+        const bool near_adherence = curvesHaveForbiddenAdherenceForTest(
+            a->second, b->second, 0.15);
+        INFO("motor same-cluster pair " << pair.id_a << "|" << pair.id_b);
+        INFO("shared_endpoint=" << pair.shared_endpoint
+             << " exemption=" << static_cast<int>(pair.exempt)
+             << " crossing=" << crossing
+             << " exact_overlap=" << exact_overlap
+             << " near_adherence=" << near_adherence);
+        CHECK_FALSE(crossing);
+        CHECK_FALSE(exact_overlap);
+    }
+}
+
+TEST_CASE("216798546 ordinary families keep smooth straight and coherent left-turn cubics",
+          "[regression][skew_straight][ordinary_family][216798546_110003449][shape][boundary][cluster]") {
+    // 保留完整分流与真实掉头邻居：隔离三条直行会遗漏12与1/2入口直段的交叉，
+    // 逐条压回单段也会遗漏13/14之间的联动。形态、物理及全图配对同时验收。
+    const auto original = loadInputOrSkip(std::string(PROJECT_ROOT_DIR) +
+                                         "/datas/216798546_110003449.json");
+    IntersectionShapeGenerator generator;
+    IntersectionOutput output;
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(original, output));
+    const double elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    INFO("complete intersection elapsed_ms=" << elapsed);
+    CHECK(elapsed < 15000.0);
+    const auto curves = curveMap(output);
+    REQUIRE(curves.size() == original.connectivities.size());
+    auto input = effectiveMotorInputForTest(original, output);
+    ClusterOrderSolver solver;
+    solver.build(input.connectivities, input.lanes, input.lane_groups, input.crosswalks);
+    const auto topology = solver.topology();
+    SDFField sdf;
+    sdf.build(input.area.geometry.bbox(), input.obstacles, 0.2,
+              obstacleAvoidanceClearanceForMode(input.mode));
+    SceneContext scene(input);
+    scene.bindSdf(&sdf);
+    scene.bindClusterTopology(&topology);
+    GenerationState state;
+    for (const auto& conn : input.connectivities) {
+        REQUIRE(curves.count(conn.id));
+        REQUIRE(curves.at(conn.id)->curve);
+        state.accepted_curves[conn.id] = *curves.at(conn.id)->curve;
+    }
+    for (const ConnId& id : {ConnId("12"), ConnId("13"), ConnId("14")}) {
+        INFO("straight connection " << id);
+        REQUIRE(curves.count(id));
+        const auto& result = *curves.at(id);
+        REQUIRE(result.curve);
+        CHECK(result.motor_logic == MotorLogicType::MotorLogic);
+        CHECK(result.status == CurveStatus::OK);
+        CHECK(result.curve->numSegments() == 1);
+        CHECK(result.curve->maxCurvature(256) < 0.10);
+        CHECK(result.curve->arcLength() /
+              (result.curve->endPt() - result.curve->startPt()).norm() < 1.03);
+    }
+    // 4/5/6均有物理安全且与最终邻居兼容的自然单段。方位档位的负分
+    // 曾越过自然候选，把4入口把手压至5.86m而5/6为21.75/22.91m。
+    // 同转向族应先尝试共同自然表达；避让回退仍由下方完整约束验收。
+    std::vector<Vec2d> left_middle_directions;
+    for (const ConnId& id : {ConnId("4"), ConnId("5"), ConnId("6")}) {
+        INFO("left-turn family member " << id);
+        const auto* conn = findConnectivity(input, id);
+        REQUIRE(conn);
+        REQUIRE(conn->turn_type == ConnTurnType::TurnLeft);
+        const auto& curve = *curves.at(id)->curve;
+        REQUIRE(curve.numSegments() == 1);
+        auto context = CurveGenerationContextBuilder().build(scene, *conn,
+            ConnectivityDirectionConfig().uturn_alignment_scope, &solver);
+        const auto reference = OrdinaryCurveInitializer().buildPreferredSingleCubic(
+            context.entry.first, context.entry.second, context.exit.first,
+            context.exit.second, conn->turn_type);
+        REQUIRE(reference.numSegments() == 1);
+        const auto& controls = curve.segs.front().ctrl;
+        for (std::size_t k = 0; k < controls.size(); ++k)
+            CHECK((controls[k] - reference.segs.front().ctrl[k]).norm() < 1e-7);
+        const double chord = (controls[3] - controls[0]).norm();
+        CHECK((controls[1] - controls[0]).norm() / chord > 0.35);
+        CHECK(curve.maxCurvature(256) < 0.10);
+        left_middle_directions.push_back((controls[2] - controls[1]).normalized());
+    }
+    for (std::size_t i = 0; i < left_middle_directions.size(); ++i)
+        for (std::size_t j = i + 1; j < left_middle_directions.size(); ++j)
+            CHECK(left_middle_directions[i].dot(left_middle_directions[j]) >
+                  std::cos(10.0 * DEG2RAD));
+    for (const auto& conn : input.connectivities) {
+        INFO("motor connection " << conn.id);
+        const auto& result = *curves.at(conn.id);
+        const auto& curve = *result.curve;
+        CHECK(result.status == CurveStatus::OK);
+        auto context = CurveGenerationContextBuilder().build(scene, conn,
+            ConnectivityDirectionConfig().uturn_alignment_scope, &solver);
+        context.profile.samples = 256;
+        context.profile.check_cluster = false;  // 全图配对在下方独立复核。
+        context.profile.check_g1 = true;
+        context.profile.enforce_fence = true;
+        context.profile.check_self_intersection = true;
+        context.profile.check_obstacle = true;
+        context.profile.check_boundary = true;
+        context.profile.road_edge_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+        context.profile.check_ordinary_shape = !context.uturn_family.geometric_uturn;
+        context.profile.check_uturn_shape = context.uturn_family.geometric_uturn;
+        context.profile.check_crosswalk = context.uturn_family.geometric_uturn;
+        const auto report = ConstraintEvaluator().evaluate(curve, context, state);
+        for (const auto& item : report.results) {
+            INFO(item.id << ": " << item.reason << " amount=" << item.violation);
+            CHECK(item.state != ConstraintState::Violated);
+        }
+        CHECK((curve.startPt() - context.entry.first).norm() < 1e-8);
+        CHECK((curve.endPt() - context.exit.first).norm() < 1e-8);
+        const double cosine = context.uturn_family.geometric_uturn ? 0.98 : 0.999;
+        CHECK(curve.startTan().normalized().dot(context.entry.second.normalized()) > cosine);
+        CHECK(curve.endTan().normalized().dot(context.exit.second.normalized()) > cosine);
+        for (std::size_t i = 1; i < curve.segs.size(); ++i) {
+            CHECK((curve.segs[i - 1].ctrl[3] - curve.segs[i].ctrl[0]).norm() < 1e-8);
+            CHECK(curve.segs[i - 1].evalDeriv1(1).normalized().dot(
+                curve.segs[i].evalDeriv1(0).normalized()) > 0.999);
+        }
+    }
+    for (const auto& pair : topology.pairs) {
+        INFO("motor pair " << pair.id_a << "|" << pair.id_b);
+        const auto& a = state.accepted_curves.at(pair.id_a);
+        const auto& b = state.accepted_curves.at(pair.id_b);
+        if (pair.exempt != CrossExemption::StructuralCross)
+            CHECK_FALSE(curvesIntersectBusiness(a, b, 0.15));
+        CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(a, b, 0.15, 1e-4));
+    }
+}
+
+TEST_CASE("216798546 110003457 left-turn family avoids handle jumps at the shape threshold",
+          "[regression][ordinary_family][216798546_110003457][shape][boundary][cluster]") {
+    const auto original = loadInputOrSkip(std::string(PROJECT_ROOT_DIR) +
+                                         "/datas/216798546_110003457.json");
+    IntersectionShapeGenerator generator;
+    IntersectionOutput output;
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(original, output));
+    const double elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    INFO("complete intersection elapsed_ms=" << elapsed);
+    CHECK(elapsed < 15000.0);
+    const auto curves = curveMap(output);
+    REQUIRE(curves.size() == original.connectivities.size());
+    auto input = effectiveMotorInputForTest(original, output);
+    ClusterOrderSolver solver;
+    solver.build(input.connectivities, input.lanes, input.lane_groups, input.crosswalks);
+    const auto topology = solver.topology();
+    SDFField sdf;
+    sdf.build(input.area.geometry.bbox(), input.obstacles, 0.2,
+              obstacleAvoidanceClearanceForMode(input.mode));
+    SceneContext scene(input);
+    scene.bindSdf(&sdf);
+    scene.bindClusterTopology(&topology);
+    GenerationState state;
+    for (const auto& conn : input.connectivities) {
+        REQUIRE(curves.count(conn.id));
+        REQUIRE(curves.at(conn.id)->curve);
+        state.accepted_curves[conn.id] = *curves.at(conn.id)->curve;
+    }
+    // 40/41/42 的交点升阶超过 1.35，44 刚好低于上限。旧硬回退导致
+    // 44 入口把手 52.33m，而42仅26.00m；完整邻居下平滑首选均可安全采用。
+    std::vector<Vec2d> middle_directions;
+    std::vector<double> start_ratios, end_ratios;
+    for (const ConnId& id : {ConnId("40"), ConnId("41"), ConnId("42"), ConnId("44")}) {
+        INFO("left-turn family member " << id);
+        const auto* conn = findConnectivity(input, id);
+        REQUIRE(conn);
+        REQUIRE(conn->turn_type == ConnTurnType::TurnLeft);
+        const auto& result = *curves.at(id);
+        REQUIRE(result.curve);
+        CHECK(result.status == CurveStatus::OK);
+        const auto& curve = *result.curve;
+        REQUIRE(curve.numSegments() == 1);
+        const auto context = CurveGenerationContextBuilder().build(scene, *conn,
+            ConnectivityDirectionConfig().uturn_alignment_scope, &solver);
+        const auto reference = OrdinaryCurveInitializer().buildPreferredSingleCubic(
+            context.entry.first, context.entry.second, context.exit.first,
+            context.exit.second, conn->turn_type, true);
+        REQUIRE(reference.numSegments() == 1);
+        const auto& c = curve.segs.front().ctrl;
+        const double chord = (c[3] - c[0]).norm();
+        for (std::size_t k = 0; k < c.size(); ++k)
+            CHECK((c[k] - reference.segs.front().ctrl[k]).norm() < 1e-7);
+        start_ratios.push_back((c[1] - c[0]).norm() / chord);
+        end_ratios.push_back((c[3] - c[2]).norm() / chord);
+        CHECK(start_ratios.back() > 0.39);
+        CHECK(start_ratios.back() < 0.42);
+        CHECK(end_ratios.back() > 0.39);
+        CHECK(end_ratios.back() < 0.42);
+        CHECK(curve.maxCurvature(256) < 0.10);
+        CHECK(curve.arcLength() / chord < 1.20);
+        middle_directions.push_back((c[2] - c[1]).normalized());
+    }
+    CHECK(*std::max_element(start_ratios.begin(), start_ratios.end()) -
+          *std::min_element(start_ratios.begin(), start_ratios.end()) < 0.01);
+    CHECK(*std::max_element(end_ratios.begin(), end_ratios.end()) -
+          *std::min_element(end_ratios.begin(), end_ratios.end()) < 0.01);
+    for (std::size_t i = 0; i < middle_directions.size(); ++i)
+        for (std::size_t j = i + 1; j < middle_directions.size(); ++j)
+            CHECK(middle_directions[i].dot(middle_directions[j]) > std::cos(10.0 * DEG2RAD));
+    for (const auto& conn : input.connectivities) {
+        INFO("motor connection " << conn.id);
+        const auto& result = *curves.at(conn.id);
+        const auto& curve = *result.curve;
+        CHECK(result.status == CurveStatus::OK);
+        auto context = CurveGenerationContextBuilder().build(scene, conn,
+            ConnectivityDirectionConfig().uturn_alignment_scope, &solver);
+        context.profile.samples = 256;
+        context.profile.check_cluster = false;  // 全图配对在下方独立复核。
+        context.profile.check_g1 = true;
+        context.profile.enforce_fence = true;
+        context.profile.check_self_intersection = true;
+        context.profile.check_obstacle = true;
+        context.profile.check_boundary = true;
+        context.profile.road_edge_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+        context.profile.check_ordinary_shape = !context.uturn_family.geometric_uturn;
+        context.profile.check_uturn_shape = context.uturn_family.geometric_uturn;
+        context.profile.check_crosswalk = context.uturn_family.geometric_uturn;
+        const auto report = ConstraintEvaluator().evaluate(curve, context, state);
+        for (const auto& item : report.results) {
+            INFO(item.id << ": " << item.reason << " amount=" << item.violation);
+            CHECK(item.state != ConstraintState::Violated);
+        }
+        CHECK((curve.startPt() - context.entry.first).norm() < 1e-8);
+        CHECK((curve.endPt() - context.exit.first).norm() < 1e-8);
+        const double cosine = context.uturn_family.geometric_uturn ? 0.98 : 0.999;
+        CHECK(curve.startTan().normalized().dot(context.entry.second.normalized()) > cosine);
+        CHECK(curve.endTan().normalized().dot(context.exit.second.normalized()) > cosine);
+        for (std::size_t i = 1; i < curve.segs.size(); ++i) {
+            CHECK((curve.segs[i - 1].ctrl[3] - curve.segs[i].ctrl[0]).norm() < 1e-8);
+            CHECK(curve.segs[i - 1].evalDeriv1(1).normalized().dot(
+                curve.segs[i].evalDeriv1(0).normalized()) > 0.999);
+        }
+    }
+    for (const auto& pair : topology.pairs) {
+        INFO("motor pair " << pair.id_a << "|" << pair.id_b);
+        const auto& a = state.accepted_curves.at(pair.id_a);
+        const auto& b = state.accepted_curves.at(pair.id_b);
+        if (pair.exempt != CrossExemption::StructuralCross)
+            CHECK_FALSE(curvesIntersectBusiness(a, b, 0.15));
+        CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(a, b, 0.15, 1e-4));
+    }
+}
+
+TEST_CASE("110003285 joint budget keeps 51 and 65 physically valid and separated",
+          "[regression][110003285_joint_stability][shape][boundary][cluster]") {
+    const auto original = loadInputOrSkip(std::string(PROJECT_ROOT_DIR) + "/datas/110003285.json");
+    IntersectionShapeGenerator generator;
+    IntersectionOutput output;
+    const auto started = std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(original, output));
+    CHECK(std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count() < 15000.0);
+    auto input = effectiveMotorInputForTest(original, output);
+    ClusterOrderSolver solver;
+    solver.build(input.connectivities, input.lanes, input.lane_groups, input.crosswalks);
+    const auto topology = solver.topology();
+    SDFField sdf;
+    sdf.build(input.area.geometry.bbox(), input.obstacles, 0.2,
+              obstacleAvoidanceClearanceForMode(input.mode));
+    SceneContext scene(input);
+    scene.bindSdf(&sdf);
+    scene.bindClusterTopology(&topology);
+    const auto curves = curveMap(output);
+    GenerationState state;
+    for (const auto& result : output.connectivity_curves)
+        if (result.curve) state.accepted_curves[result.id] = *result.curve;
+    // 本例独立验收51/65的形态、物理和全部同簇邻居。64的旧段数要求已按
+    // 用户指示删除，但不能放宽51/65的约束来掩盖预算耗尽留下的真实交叉。
+    // 65的参考通道必须在实际51/65空域耗尽后优先补齐，不能被其它成员
+    // 多段宽池的扫描顺序饿死；同时独立检查全部邻居，防止转移冲突对象。
+    for (const auto& conn : input.connectivities) {
+        if (conn.id != "51" && conn.id != "65") continue;
+        INFO("joint member " << conn.id);
+        REQUIRE(curves.count(conn.id));
+        REQUIRE(curves.at(conn.id)->curve);
+        CHECK(curves.at(conn.id)->status == CurveStatus::OK);
+        auto context = CurveGenerationContextBuilder().build(scene, conn,
+            ConnectivityDirectionConfig().uturn_alignment_scope, &solver);
+        context.profile.samples = 256;
+        context.profile.check_g1 = true;
+        context.profile.enforce_fence = !input.area.geometry.outer.empty();
+        context.profile.check_self_intersection = true;
+        context.profile.check_obstacle = true;
+        context.profile.check_boundary = true;
+        context.profile.check_cluster = true;
+        context.profile.allow_structural_cross = true;
+        context.profile.road_edge_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+        context.profile.check_ordinary_shape = !context.uturn_family.geometric_uturn;
+        context.profile.check_uturn_shape = context.uturn_family.geometric_uturn;
+        context.profile.check_crosswalk = context.uturn_family.geometric_uturn;
+        const auto report = ConstraintEvaluator().evaluate(*curves.at(conn.id)->curve, context, state);
+        for (const auto& item : report.results) {
+            INFO(item.id << ": " << item.reason);
+            if (item.severity == ConstraintSeverity::Hard)
+                CHECK(item.state != ConstraintState::Violated);
+        }
+    }
+    REQUIRE(curves.count("51"));
+    REQUIRE(curves.count("65"));
+    CHECK(curves.at("51")->curve->numSegments() == 3);
+    CHECK(curves.at("65")->curve->numSegments() == 2);
+    for (const auto& pair : topology.pairs) {
+        if (pair.id_a != "51" && pair.id_b != "51" &&
+            pair.id_a != "65" && pair.id_b != "65") continue;
+        INFO("joint neighbour " << pair.id_a << "|" << pair.id_b);
+        const auto& a = state.accepted_curves.at(pair.id_a);
+        const auto& b = state.accepted_curves.at(pair.id_b);
+        if (pair.exempt != CrossExemption::StructuralCross)
+            CHECK_FALSE(curvesIntersectBusiness(a, b, 0.15));
+        CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(a, b, 0.15, 1e-4));
+    }
+}
+
+
+// 真实同簇右转、同入左转和32/33必须联合验证完整生产输出；不能用单条物理安全替代。
+TEST_CASE("216784982 ordered right fans stay in the intersection and avoid every approach mouth",
+          "[regression][fan-gates][boundary][obstacle][shape][cluster]") {
+    const auto original=loadInputOrSkip(std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
+    IntersectionOutput output;IntersectionShapeGenerator generator;
+    const auto start=std::chrono::steady_clock::now();
+    REQUIRE(generator.generate(original,output));
+    CHECK(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<15000);
+    auto input=effectiveMotorInputForTest(original,output);
+    const auto mouths=laneMouthBoundaries(input);
+    REQUIRE_FALSE(mouths.empty());
+    ClusterOrderSolver solver;solver.build(input.connectivities,input.lanes,input.lane_groups,input.crosswalks);
+    const auto topology=solver.topology();SDFField sdf;
+    sdf.build(input.area.geometry.bbox(),input.obstacles,0.2,obstacleAvoidanceClearanceForMode(input.mode));
+    SceneContext scene(input);scene.bindSdf(&sdf);scene.bindClusterTopology(&topology);
+    const auto curves=curveMap(output);GenerationState state;
+    for(const auto& c:output.connectivity_curves)if(c.curve)state.accepted_curves[c.id]=*c.curve;
+    const std::set<std::string> targets={"19","91","97","98","99","105","20","21","32","33","51","52","53","54","55","56","57","58","62","68","69","70"};
+    for(const auto& id:targets) {
+        INFO("target="<<id);
+        REQUIRE(curves.count(id));REQUIRE(curves.at(id)->curve);
+        const auto it=std::find_if(input.connectivities.begin(),input.connectivities.end(),[&](const Connectivity& c){return c.id==id;});
+        const auto* conn=it==input.connectivities.end() ? nullptr : &*it;
+        REQUIRE(conn);
+        auto context=CurveGenerationContextBuilder().build(scene,*conn,ConnectivityDirectionConfig().uturn_alignment_scope,&solver);
+        context.profile.samples=256;context.profile.check_g1=true;context.profile.check_ordinary_shape=true;
+        context.profile.check_cluster=true;context.profile.cluster_endpoint_tolerance=0.15;
+        context.profile.allow_structural_cross=true; // 与生产同一拓扑豁免；不豁免贴合或真实非结构性交叉。
+        context.profile.road_edge_clearance=roadEdgeAvoidanceClearanceForMode(input.mode);
+        const auto report=ConstraintEvaluator().evaluate(*curves.at(id)->curve,context,state);
+        for(const auto& result:report.results) {
+            INFO(result.id<<" "<<result.reason);
+            CHECK(result.state!=ConstraintState::Violated);
+        }
+    }
+    const std::vector<std::string> family={"91","97","98","99","105"};
+    for(std::size_t i=0;i<family.size();++i)for(std::size_t j=i+1;j<family.size();++j) {
+        const auto& a=*curves.at(family[i])->curve;const auto& b=*curves.at(family[j])->curve;
+        INFO("fan="<<family[i]<<"|"<<family[j]);
+        CHECK_FALSE(parallelFanHandlesOutOfOrder(a,b));
+        CHECK_FALSE(curvesIntersectBusiness(a,b,0.15));
+        CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(a,b,0.15,1e-4));
+    }
+    for(const auto& members:std::vector<std::vector<std::string>>{{"32","33"},{"51","52","53","54","55"}}) {
+        for(std::size_t i=0;i<members.size();++i)for(std::size_t j=i+1;j<members.size();++j) {
+            INFO("same entry="<<members[i]<<"|"<<members[j]);
+            const auto& a=*curves.at(members[i])->curve;const auto& b=*curves.at(members[j])->curve;
+            CHECK_FALSE(curvesIntersectBusiness(a,b,0.15));
+            CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(a,b,0.15,1e-4));
+        }
+    }
+    // 51没有必要避让；与52/53/54应同为单段且把手比例连续。55另受真实Boundary阻塞，
+    // 仍接受必要避让，但不免除上面的全物理、形态、G1及同簇约束。
+    const std::vector<std::string> natural_left={"51","52","53","54"};
+    for(std::size_t i=0;i<natural_left.size();++i) {
+        const auto& a=*curves.at(natural_left[i])->curve;
+        INFO("left shape="<<natural_left[i]);CHECK(a.numSegments()==1);
+        if(i==0)continue;
+        const auto& b=*curves.at(natural_left[i-1])->curve;
+        const double la=(a.endPt()-a.startPt()).norm(),lb=(b.endPt()-b.startPt()).norm();
+        CHECK(std::abs((a.segs.front().ctrl[1]-a.startPt()).norm()/la-
+            (b.segs.front().ctrl[1]-b.startPt()).norm()/lb)<0.10);
+        CHECK(std::abs((a.endPt()-a.segs.back().ctrl[2]).norm()/la-
+            (b.endPt()-b.segs.back().ctrl[2]).norm()/lb)<0.10);
+    }
+    // 进入侧避让直行不得只保证曲线不交；共同P1、P2序和局部均衡同时验收。
+    std::vector<BezierCurve> straight_family;
+    for(const auto& id:std::vector<std::string>{"56","57","58"})straight_family.push_back(*curves.at(id)->curve);
+    CHECK(straightFamilyEntrySpreadBalanced(straight_family));
+    for(std::size_t i=0;i<3;++i)for(std::size_t j=i+1;j<3;++j) {
+        INFO("straight controls="<<i<<"|"<<j);
+        CHECK((straight_family[i].segs.front().ctrl[1]-straight_family[j].segs.front().ctrl[1]).norm()<0.01);
+        CHECK_FALSE(straightFamilyControlChainsCross(straight_family[i],straight_family[j]));
+        CHECK_FALSE(curvesIntersectBusiness(straight_family[i],straight_family[j],0.15));
+        CHECK_FALSE(curvesHaveForbiddenAdherenceForAudit(straight_family[i],straight_family[j],0.15,1e-4));
+    }
+}
+
+// 19必须仍按机动生成；只有原端点/G1、少段必要性和完整整图门禁均满足才算修复640。
+TEST_CASE("216784982 motor-routed nonmotor right 19 avoids RoadEdge 640", "[regression][road640]") {
+    const auto original=loadInputOrSkip(std::string(PROJECT_ROOT_DIR)+"/datas/216784982_110004764.json");
+    IntersectionOutput output;IntersectionShapeGenerator generator;
+    const auto start=std::chrono::steady_clock::now();REQUIRE(generator.generate(original,output));
+    CHECK(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<15000);
+    auto input=effectiveMotorInputForTest(original,output);const auto curves=curveMap(output);
+    REQUIRE(curves.count("19"));const auto& result=*curves.at("19");REQUIRE(result.curve);
+    CHECK(result.motor_logic==MotorLogicType::MotorLogic);CHECK(result.status==CurveStatus::OK);
+    const auto* conn=findConnectivity(input,"19");REQUIRE(conn);CHECK_FALSE(conn->fixed_shape);
+    CHECK(conn->motor_lane==MotorLaneType::NonMotorLane);CHECK(conn->turn_type==ConnTurnType::TurnRight);
+    ClusterOrderSolver solver;solver.build(input.connectivities,input.lanes,input.lane_groups,input.crosswalks);
+    const auto topology=solver.topology();SDFField sdf;
+    sdf.build(input.area.geometry.bbox(),input.obstacles,0.2,obstacleAvoidanceClearanceForMode(input.mode));
+    SceneContext scene(input);scene.bindSdf(&sdf);scene.bindClusterTopology(&topology);GenerationState state;
+    for(const auto& c:output.connectivity_curves)if(c.curve)state.accepted_curves[c.id]=*c.curve;
+    auto context=CurveGenerationContextBuilder().build(scene,*conn,ConnectivityDirectionConfig().uturn_alignment_scope,&solver);
+    context.profile.samples=512;context.profile.check_g1=true;context.profile.check_ordinary_shape=true;
+    context.profile.check_ordinary_min_segments=true;context.profile.check_cluster=true;
+    context.profile.allow_structural_cross=true;context.profile.cluster_endpoint_tolerance=0.15;
+    context.profile.road_edge_clearance=roadEdgeAvoidanceClearanceForMode(input.mode);
+    const auto report=ConstraintEvaluator().evaluate(*result.curve,context,state);
+    for(const auto& r:report.results) {INFO(r.id<<" "<<r.reason);CHECK(r.state!=ConstraintState::Violated);}
+    CHECK(result.curve->numSegments()==2);
+    CHECK((result.curve->startPt()-context.entry.first).norm()<1e-10);
+    CHECK((result.curve->endPt()-context.exit.first).norm()<1e-10);
+    const auto edge=std::find_if(input.boundaries.begin(),input.boundaries.end(),[](const Boundary& b){return b.id=="640";});
+    REQUIRE(edge!=input.boundaries.end());const std::vector<Boundary> edges{*edge};
+    const auto samples=result.curve->sampleByArcLength(2048);
+    for(std::size_t i=1;i<samples.size();++i)for(std::size_t j=1;j<edge->geometry.points.size();++j)
+        CHECK_FALSE(segmentHasForbiddenBoundaryContact(samples[i-1],samples[i],edge->geometry.points[j-1].xy(),edge->geometry.points[j].xy(),result.curve->startPt(),result.curve->endPt()));
+    const auto gap=measureCurveRoadEdgeClearanceForAudit(*result.curve,edges,Boundary::Type::RoadEdge,context.profile.road_edge_clearance,2048,kConnectionPointTolerance);
+    CHECK(gap.required_clearance==1.0);CHECK(roadEdgeClearanceDeficit(gap,context.profile.road_edge_clearance)<=kRoadEdgeClearanceRoundingTol);
 }

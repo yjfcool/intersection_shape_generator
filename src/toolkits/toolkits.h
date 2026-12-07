@@ -28,7 +28,11 @@ namespace isg {
     /// 按配置统一同组车道的路口端切向，不修改车道端点位置。
     void ConnectivityDirectionNormalizer(IntersectionInput& input, const ConnectivityDirectionConfig& config);
 
-    /// 机动挂接和非机动挂接数据过滤器：机动挂接包含机动车道+按机动挂接逻辑处理的非机动车道。
+    /// 初筛机动/非机动挂接；顶层生成器随后先提取并处理非机动骨干，骨干路由不成立的直行/左转再回退到机动。
+    /// 右转非机动车道右侧途经其它组时走非机动，不要求提右；无组（含任一端提右）或无法定位时走机动。
+    /// 右侧组按输入路口外环的逆时针开区间统计，支持凹凸边界；定位无效不能证明右侧空旷。
+    /// 两端非机动、任一端均非提右且右侧无进/出组的直行走机动，其形态参与骨干补缝；其余直行任一端为提右非机动车道时优先走非机动。
+    /// 普通左转的进入机动/退出非机动/非提右候选先参加骨干预检，成功走非机动、失败由顶层回退机动。
     IntersectionInput ConnectivityMotorLogicFilter(const IntersectionInput& raw_input, bool is_motorlogic = true);
 
 };

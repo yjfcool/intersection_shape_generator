@@ -58,10 +58,12 @@ ConstraintProfile diagProfile(int mode) {
     p.check_uturn_shape = true;
     p.check_crosswalk = true;
     p.check_cluster = true;
+    p.allow_structural_cross = true;
     p.obstacle_clearance = 0.0;
     p.road_edge_clearance = mode == 2 ? 1.0 : 0.0;
-    p.cluster_endpoint_tolerance = 0.30;
-    p.samples = 32;
+    p.cluster_endpoint_tolerance = 0.15;
+    p.cluster_adherence_tolerance = 1e-4;
+    p.samples = 128;
     return p;
 }
 
@@ -270,6 +272,14 @@ int main(int argc, char** argv) {
     }
 
     IntersectionInput input = InputNormalizer(raw);
+    // 审计最终机动集合，包含骨干预检回退；非机动折线不属于机动Bezier拓扑。
+    std::unordered_set<ConnId> motor_ids;
+    for (const auto& curve : output.connectivity_curves)
+        if (curve.motor_logic == MotorLogicType::MotorLogic) motor_ids.insert(curve.id);
+    input.connectivities.erase(std::remove_if(input.connectivities.begin(),
+        input.connectivities.end(), [&](const Connectivity& conn) {
+            return !motor_ids.count(conn.id);
+        }), input.connectivities.end());
     const ConnectivityDirectionConfig dir_cfg;
     ConnectivityDirectionNormalizer(input, dir_cfg);
 
@@ -336,7 +346,7 @@ int main(int argc, char** argv) {
 
         const BezierCurve single = ordinary.buildPreferredSingleCubic(
             context.entry.first, context.entry.second, context.exit.first,
-            context.exit.second);
+            context.exit.second, conn.turn_type);
         const ConstraintReport single_report =
             evaluator.evaluate(single, context, others);
 
@@ -348,7 +358,7 @@ int main(int argc, char** argv) {
 
         std::printf("== %s  turn=%d fixed=%d lane_type=%d in_geom_pts=%zu\n",
                     conn.id.c_str(), (int)context.turn, (int)conn.fixed_shape,
-                    (int)conn.lane_type, conn.geometry.points.size());
+                    (int)conn.motor_lane, conn.geometry.points.size());
         std::printf("   chord=%.2fm turn_strength=%.3f status=%d reason=\"%s\"\n",
                     chord_len, turn_strength, (int)cc.status,
                     cc.violation.reason.c_str());

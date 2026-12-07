@@ -8,7 +8,9 @@ struct LayoutPath {
     std::vector<size_t> uses;
     LineString2d body, geometry;
     double radius = 0.0;
-    bool fixed = false, connected = true;
+    // 虚拟组骨干距车道端点仅2m；保留可输出的短直段，避免圆角吃满挂接距离。
+    double endpoint_straight_reserve = 0.0;
+    bool fixed = false, connected = true, spacing_feasible = true;
     size_t rank = 0, count = 1;
 };
 struct LayoutCorridor {
@@ -19,6 +21,8 @@ struct LayoutCorridor {
     double min_offset = -std::numeric_limits<double>::infinity();
     double max_offset = std::numeric_limits<double>::infinity();
     bool allow_surface_shift = false;
+    // 外围机动直行已经占用零轨位；即使只有一条普通非机动使用Gap，也必须允许有界偏移避重叠。
+    bool reserved_straight = false;
 };
 
 /// 按明确来源面及共线几何匹配通道。复合骨干每个来源面分别裁剪；Gap不借用相邻面。
@@ -100,6 +104,12 @@ void constrainSourceSurfaceCorridors(std::vector<LayoutCorridor>& corridors,
 
 // 对称共线投影检查；只将正长度交集视为重叠，点接触另行检查。
 double overlapLength(const Vec2d& a, const Vec2d& b, const Vec2d& c, const Vec2d& d) {
+    // 正长度共线交集必然具有相交包围盒；保留原共线容差后再精算，
+    // 避免每个候选对远处数千机动车采样段反复开方和归一化。
+    if (std::max(a.x(), b.x()) + 1e-8 < std::min(c.x(), d.x()) ||
+        std::max(c.x(), d.x()) + 1e-8 < std::min(a.x(), b.x()) ||
+        std::max(a.y(), b.y()) + 1e-8 < std::min(c.y(), d.y()) ||
+        std::max(c.y(), d.y()) + 1e-8 < std::min(a.y(), b.y())) return 0;
     const Vec2d ab = b - a, cd = d - c;
     const double la = ab.norm(), lb = cd.norm();
     if (la < 1e-8 || lb < 1e-8) return 0;
@@ -204,7 +214,7 @@ double unconstrainedStationTrackOffset(size_t index, const std::vector<size_t>& 
     const size_t position = static_cast<size_t>(found-active.begin());
     // 单独普通路径默认零偏移；来源面内首轮受阻后允许在已验证的面宽内避让。
     if (active.size() == 1 && uturnTrackSide(paths[index], c) == 0)
-        return c.allow_surface_shift && !c.surfaces.empty() ? shift : 0;
+        return c.reserved_straight || (c.allow_surface_shift && !c.surfaces.empty()) ? shift : 0;
     size_t lo = kInvalidIndex, hi = 0, negative = 0, positive = 0;
     for (size_t i = 0; i < active.size(); ++i) {
         const auto& path = paths[active[i]];
@@ -375,8 +385,26 @@ struct LayoutGeometry { LineString2d body, full; };
 LayoutGeometry makeLayoutGeometry(const LayoutPath& path, const std::vector<Vec3d>& knots, double radius) {
     LayoutGeometry result;
     if (path.fixed) { result.body.points = result.full.points = path.raw; return result; }
-    result.full = nonmotor_detail::roundAttachedPolyline(knots, path.entry, path.entry_dir,
-        path.exit, path.exit_dir, radius);
+    Vec3d entry_anchor = path.entry, exit_anchor = path.exit;
+    if (radius > 0 && path.endpoint_straight_reserve > 0 && !knots.empty()) {
+        // 先沿真实车道方向保留最小点距以上的直段，再对剩余挂接统一圆角；
+        // 高程按原进出段线性插值，最终空间/重叠审计仍使用包含直段的完整几何。
+        const auto reserve = [&](const Vec3d& endpoint, const Vec2d& direction, const Vec3d& attachment) {
+            const double length = (attachment.xy()-endpoint.xy()).norm();
+            const double keep = std::min(path.endpoint_straight_reserve,0.25*length);
+            return direction.norm() > 1e-8 && length > 1e-8
+                ? Vec3d(endpoint.xy()+direction.normalized()*keep,
+                        endpoint.z()+(attachment.z()-endpoint.z())*keep/length) : endpoint;
+        };
+        entry_anchor = reserve(path.entry,path.entry_dir,knots.front());
+        exit_anchor = reserve(path.exit,-path.exit_dir,knots.back());
+    }
+    result.full = nonmotor_detail::roundAttachedPolyline(knots, entry_anchor, path.entry_dir,
+        exit_anchor, path.exit_dir, radius);
+    if ((entry_anchor.xy()-path.entry.xy()).norm() > 1e-8)
+        result.full.points.insert(result.full.points.begin(),path.entry);
+    if ((exit_anchor.xy()-path.exit.xy()).norm() > 1e-8)
+        result.full.points.push_back(path.exit);
     if (!isUTurn(path.connection->turn_type) && radius > 0.0 && result.full.points.size() > 3) {
         // 一次端部过渡后，偏移轨位交点仍可能留下短的内部miter；再以较小截距
         // 只圆化内部真实折点，避免把车道端点或掉头最短路径重新拉偏。
@@ -492,9 +520,12 @@ std::pair<int, int> layoutSpatialScore(const LineString2d& full, const LayoutPat
     int clearance = minimumRoadEdgeDistance(full, input.boundaries) + 1e-9 < config.road_edge_clearance ? 1 : 0;
     const Lane* en = input.findLane(path.connection->entry_lane_id);
     const Lane* ex = input.findLane(path.connection->exit_lane_id);
-    const double motor_clearance = en && ex && en->motoway && !ex->motoway ? config.motor_to_nm_clearance : 0;
+    const double motor_clearance = (en && ex && en->motor_lane == MotorLaneType::MotorLane &&
+        ex->motor_lane == MotorLaneType::NonMotorLane) ? config.motor_to_nm_clearance : 0;
     for (const auto& motor : motors) {
-        if (minimumPolylineDistance(full, motor.geometry) + 1e-9 < motor_clearance) ++clearance;
+        // 零净距下非负距离不可能违约；重叠仍由下面独立的硬约束验收。
+        if (motor_clearance > 0 &&
+            minimumPolylineDistance(full, motor.geometry) + 1e-9 < motor_clearance) ++clearance;
         bool overlap = false;
         for (size_t a = 1; a < full.points.size() && !overlap; ++a)
             for (size_t b = 1; b < motor.geometry.points.size() && !overlap; ++b)
@@ -507,13 +538,24 @@ std::pair<int, int> layoutSpatialScore(const LineString2d& full, const LayoutPat
 
 #include "nonmotor/nonmotor_boundary_avoidance.inc"
 #include "nonmotor/nonmotor_attachment_windows.inc"
+#include "nonmotor/nonmotor_point_thinning.inc"
 
 std::vector<ConnectivityCurve> layoutNonMotorPaths(const IntersectionInput& input,
     const std::vector<ConnectivityCurve>& motors, NonMotorBackbone& backbone, const NonmotorConifg& config) {
     recoverClosedRingFromEdgeGraph(backbone);
+    // 混合横道场景也可能只给掉头的缺横道组补线；端部短直段仅用于关联这些组的路径。
+    const auto uses_group_spine = [&](const Connectivity& connection) {return std::any_of(
+        backbone.edges.begin(),backbone.edges.end(),[&](const NonMotorBackboneEdge& edge) {
+            return std::any_of(edge.source_surface_ids.begin(),edge.source_surface_ids.end(),
+                [&](const std::string& id) { return (input.crosswalks.empty() && id.find("group_")==0) ||
+                    id=="group_"+connection.enterGroupId ||
+                    id=="group_"+connection.exitGroupId; });
+        });};
     std::vector<LayoutPath> paths;
     for (const auto& connection : input.connectivities) {
         LayoutPath p; p.connection = &connection;
+        if (uses_group_spine(connection))
+            p.endpoint_straight_reserve = std::max(0.25,1.25*config.point_min_spacing);
         const auto entry = input.entryPtDir(connection.entry_lane_id), exit = input.exitPtDir(connection.exit_lane_id);
         p.entry = Vec3d(entry.first, laneEndpointZ(input, connection.entry_lane_id, true));
         p.exit = Vec3d(exit.first, laneEndpointZ(input, connection.exit_lane_id, false));
@@ -529,6 +571,13 @@ std::vector<ConnectivityCurve> layoutNonMotorPaths(const IntersectionInput& inpu
                         config.short_same_segment_max_length);
                 }
                 p.raw = backbonePath(backbone, from, to, isUTurn(connection.turn_type)).points;
+                // 缺横道补线可形成局部连续开链；掉头不要求其它路臂也闭环，但必须沿真实边图截取。
+                if (p.raw.empty() && isUTurn(connection.turn_type) && backbone.ring_geometry.points.empty())
+                    p.raw=openBackbonePath(backbone,from,to,true).points;
+                // 直行/左转跨开链时使用与顶层预检相同的有向截取，不能准入后跨缺口直连。
+                if (p.raw.empty() && (connection.turn_type == ConnTurnType::Straight ||
+                                      connection.turn_type == ConnTurnType::TurnLeft))
+                    p.raw = counterClockwiseBackbonePath(backbone, from, to).points;
                 if (p.raw.empty()) { p.raw = {from.point, to.point}; p.connected = false; }
             } else p.connected = false;
         }
@@ -550,6 +599,15 @@ std::vector<ConnectivityCurve> layoutNonMotorPaths(const IntersectionInput& inpu
     for (size_t i = 0; i < reference_count; ++i) center += reference[i].xy();
     if (reference_count) center /= static_cast<double>(reference_count);
     buildOccupancy(paths, uses, corridors, roots, center);
+    // 只给与真实来源正长度共线重叠的通道添加占位，不扩大其它Gap或来源面的可移动范围。
+    for (auto& corridor:corridors) for (const auto& source:backbone.straight_gap_sources) {
+        if (corridor.stations.size()<2) continue;
+        const Vec2d a=corridor.origin+corridor.stations.front()*corridor.tangent;
+        const Vec2d b=corridor.origin+corridor.stations.back()*corridor.tangent;
+        for (size_t i=1;i<source.geometry.points.size();++i)
+            if (overlapLength(a,b,source.geometry.points[i-1].xy(),source.geometry.points[i].xy())>1e-6)
+                corridor.reserved_straight=true;
+    }
     constrainSourceSurfaceCorridors(corridors,backbone,input,config.source_surface_clearance);
     std::map<size_t, std::vector<size_t>> components;
     for (size_t i = 0; i < paths.size(); ++i) components[layoutRoot(roots, i)].push_back(i);
@@ -647,6 +705,7 @@ std::vector<ConnectivityCurve> layoutNonMotorPaths(const IntersectionInput& inpu
     // 绕行随后仍按完整边界/障碍/来源面约束复核并保留固定端点。
     for (auto& path : paths) repairAttachmentWindows(path,input,motors,config,barriers,uses,corridors);
     for (auto& path : paths) avoidNonmotorBoundaries(path,input,motors,config,barriers,uses,corridors,paths);
+    for (auto& path : paths) thinLayoutPath(path,input,motors,config,barriers,uses,corridors);
     std::vector<ConnectivityCurve> result(paths.size()); std::vector<LineString2d> bodies;
     const auto issue = [&](size_t i, const std::string& reason, bool hard) {
         auto& out = result[i];
@@ -660,19 +719,22 @@ std::vector<ConnectivityCurve> layoutNonMotorPaths(const IntersectionInput& inpu
     for (size_t i = 0; i < paths.size(); ++i) {
         const auto& p = paths[i]; const auto& c = *p.connection; auto& out = result[i];
         out.id = c.id; out.entry_lane_id = c.entry_lane_id; out.exit_lane_id = c.exit_lane_id; out.turn_type = c.turn_type;
-        out.lane_type = MotorLaneType::NonMotorLane; out.logic_type = MotorLogicType::NonMotorLogic;
-        out.fixed_shape = c.fixed_shape; out.update_shape = false; out.geometry = p.geometry;
+        out.motor_lane = c.motor_lane; out.motor_logic = MotorLogicType::NonMotorLogic;
+        out.fixed_shape = c.fixed_shape; out.update_shape = true; out.geometry = p.geometry;
         bodies.push_back(p.body); 
         if (pathHitsObstacle(out.geometry, input.obstacles)) {
             out.status = CurveStatus::WarnA2; out.violation.type = ViolationInfo::InfeasibilityType::ForcedCross;
             out.violation.reason = "non-motor backbone intersects an obstacle";
         }
         if (!p.connected) issue(i, "no connected backbone route between lane attachments", true);
+        if (!p.spacing_feasible) issue(i, "cannot preserve shape and constraints with non-motor point spacing > " +
+            std::to_string(config.point_min_spacing) + " m", true);
         if (layoutSelfIntersects(out.geometry)) issue(i, "non-motor path self-intersection", true);
         std::string source_id;
         if (layoutLeavesSourceSurface(out.geometry,p,uses,corridors,&source_id))
             issue(i, "non-motor path leaves source surface: " + source_id, true);
-        if (pathOutsideFence(out.geometry, input.area.geometry)) issue(i, "non-motor path leaves intersection fence", false);
+        // 非机动车挂接同样不得离开输入路口面；面外无法通过“降级”状态交付。
+        if (pathOutsideFence(out.geometry, input.area.geometry)) issue(i, "non-motor path leaves intersection fence", true);
         if (pathHitsBoundary(out.geometry, input.boundaries)) issue(i, "non-motor path intersects Boundary/RoadEdge", true);
         // 平滑或窗口拼接也不能使绕行净距失效；固定端点/固定形态不满足时保留诊断并硬失败。
         if (std::isfinite(nonmotorFirstBoundaryConflict(out.geometry,barriers)))
@@ -680,7 +742,8 @@ std::vector<ConnectivityCurve> layoutNonMotorPaths(const IntersectionInput& inpu
         if (minimumRoadEdgeDistance(out.geometry, input.boundaries) + 1e-9 < config.road_edge_clearance) issue(i, "non-motor path is too close to RoadEdge", false);
         for (const auto& motor : motors) {
             const Lane* en = input.findLane(c.entry_lane_id); const Lane* ex = input.findLane(c.exit_lane_id);
-            const double clearance = en && ex && en->motoway && !ex->motoway ? config.motor_to_nm_clearance : 0;
+            const double clearance = (en && ex && en->motor_lane == MotorLaneType::MotorLane &&
+                ex->motor_lane == MotorLaneType::NonMotorLane) ? config.motor_to_nm_clearance : 0;
             if (clearance > 0 && minimumPolylineDistance(out.geometry, motor.geometry) + 1e-9 < clearance)
                 issue(i, "motor clearance conflict: " + motor.id, false);
             bool overlap = false;

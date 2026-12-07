@@ -5,8 +5,15 @@
 #include <algorithm>
 #include <limits>
 #include <functional>
+#include <atomic>
 
 namespace isg {
+
+// 各对象共享单调内容版本，避免地址复用或赋值后派生索引误用旧网格。
+static std::uint64_t nextSdfRevision() {
+    static std::atomic<std::uint64_t> revision(0);
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 static double ptSegDist(const Vec2d& p, const Vec2d& a, const Vec2d& b) {
     Vec2d ab = b - a, ap = p - a;
@@ -36,6 +43,7 @@ bool SDFField::insideAny(const Vec2d& pt, const std::vector<Polygon2d>& polys) c
 }
 
 void SDFField::build(const BoundingBox2d& roi, const std::vector<Obstacle>& obs, double cs, double buf) {
+    revision_ = nextSdfRevision();
     CacheKey key{roi, obs, cs, buf};
 
     // 尝试从缓存获取
@@ -87,6 +95,7 @@ void SDFField::build(const BoundingBox2d& roi, const std::vector<Obstacle>& obs,
 }
 
 void SDFField::buildFromPolygons(const BoundingBox2d& roi, const std::vector<Polygon2d>& polys, double cs) {
+    revision_ = nextSdfRevision();
     cs_ = cs;
     buffer_radius_ = 0.0;
     roi_ = roi;
@@ -115,6 +124,7 @@ void SDFField::rebuildGrid(const std::vector<Polygon2d>& ops) {
 }
 
 void SDFField::updateRegion(const BoundingBox2d& dirty, const std::vector<Obstacle>& obs, double buf) {
+    revision_ = nextSdfRevision();
     std::vector<Polygon2d> lp;
     for (auto& o : obs)
         lp.push_back(o.geometry);

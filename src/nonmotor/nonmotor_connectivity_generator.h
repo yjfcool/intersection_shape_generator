@@ -18,11 +18,20 @@ struct NonmotorConifg {
     double source_surface_clearance = 0.3; ///< 来源面内中部目标边界净距；原骨干空间更窄时保持其已有净距（米）
     double island_max_dist          = 20.0; ///< 安全岛距端点的最大穿行距离（Q4）
     double l_turn_knee_max_offset   = 1.0;  ///< L型左转折弯膝点距两者中位的最大偏差（Q2）
+    double point_min_spacing        = 0.2;  ///< 最终生成折线的XY相邻点距严格大于此值；<=0关闭抽稀，fixed_shape保留
+    double point_simplification_error = 0.05; ///< 曲率自适应抽稀相对拟合折线的平面/高程最大偏差（米）
 };
 
-/// 非机动车道挂接形态主生成器。
+/// 非机动车道挂接形态主生成器；顶层先预检直行/左转的严格骨干路由，再生成曲线。
+/// 全无横道及局部掉头组缺横道时，提取器提供默认内移2m、按组间道路前沿加深的组骨干，
+/// 关联路径的短挂接先保留可输出端部直段。完全无横道时局部12m避让失败可扩至40m，仍限制512节点。
+/// 分流器可将任一端为提右非机动车道的直行送入本模块；另一端允许为机动车道，仍执行适用的机动车净距验收。
+/// 两端非机动且右侧无组的非提右外围直行先按机动生成，并截取为骨干缝隙；其真实几何自动并入占位，禁止正长度重叠。
 /// 1. 进入切向、退出反向切向的射线与主环/分支求最近交点，作为有效骨干路径的原始截取点。
-/// 2. 普通直行/左转按主环逆时针截取，掉头取较短方向；同分支直接截取有效区间。
+/// 2. 普通直行/左转及右侧途经其它组的右转按主环逆时针截取，掉头取较短方向。
+///    右转有组即准入，不要求提右；无组（含任一端提右）或无法定位时由顶层按机动处理。
+///    直行/左转无主环时按骨干节点中心的绕行角度确定边向，沿真实相邻边连续截取开链；不跨缺口补直线。
+///    掉头无主环时沿实际连续边图做一次双向最短路，保留内部点；不依赖其它路臂形成闭环。
 ///    多点道路Gap的内部形态参与完整截取；分支按节点坐标映射环段，拓扑节点序与几何段序独立。
 /// 3. 以实际几何段和截取站距构建占用区间，识别整段、部分及反向共享。
 /// 4. 按每个局部共享区间的实际占用者分配居中等间距轨位；内部节点不强制回零。
@@ -45,7 +54,9 @@ struct NonmotorConifg {
 ///    非掉头挂接若两端落在同一骨干同一几何分段且有效长度不超过
 ///    short_same_segment_max_length，则将两交点合并为两点间骨干中点，作为唯一公共交点。
 ///    圆角新增空间违规时在相同轨位上最多6次减半截距，保留0.2米采样规则。
-/// 6. 统一验收最终几何的有效骨干重叠、完整路径自交及空间约束。
+/// 6. 圆角/绕行后按曲率和形态误差抽稀，直段稀疏、弯曲段加密；默认XY点距严格>0.2米。
+///    固定端点XYZ和fixed_shape不变；不能同时满足形态/空间/点距时显式Infeasible，保留诊断几何。
+///    抽稀后的实际几何重新提取有效骨干，并统一验收重叠、完整路径自交及空间约束。
 ///    所有Boundary类型（含Other）均禁止穿越；进入、退出及骨干段的冲突在最终几何上局部绕行。
 ///    距边缘不足boundary_avoidance_clearance（默认1米）也触发绕行；外扩、可见边、平滑后及最终验收使用同一净距。
 ///    有限边界外扩后建立不超过512节点的局部可见图，每窗口最多尝试4个范围，每曲线最多修复12处；
@@ -60,8 +71,8 @@ public:
     explicit NonMotorConnectivityGenerator(const NonmotorConifg& cfg = {});
 
     /// 生成所有按非机动逻辑处理的连通曲线，输出顺序与 input.connectivities 一致。
-    /// @param input         经 ConnectivityMotorLogicFilter(false) 过滤的输入
-    /// @param motor_curves  已生成的机动车道曲线（参与最终重叠/净距验收）
+    /// @param input         经初筛及直行/左转骨干预检后的非机动输入
+    /// @param motor_curves  可选已有机动曲线；另自动合并backbone_output.straight_gap_sources参与布局和验收，按ID去重。
     std::vector<ConnectivityCurve> generate(
         const IntersectionInput& input,
         const std::vector<ConnectivityCurve>& motor_curves,
@@ -71,5 +82,22 @@ private:
     NonmotorConifg config_;
 
 };
+
+/// 直行/左转非机动挂接的骨干预检失败信息；失败连接应回退到机动挂接逻辑。
+struct NonMotorBackboneRouteFailure {
+    ConnId connectivity_id;
+    std::string reason;
+};
+
+/// 进入车道沿行驶方向、退出车道沿反方向延长，各取骨干有效有限线段上的最近真实交点，并检查能否连续逆时针截取。
+/// 仅检查直行/左转；延长射线无固定长度上限，不借投影或骨干无限支撑线伪造交点。
+/// 开链按骨干节点中心（缺节点时取几何包围盒中心）的边角度增量确定绕行方向，与点列输入顺序无关。
+std::vector<NonMotorBackboneRouteFailure> findNonMotorBackboneRouteFailures(
+    const IntersectionInput& input, NonMotorBackbone backbone);
+
+/// 后生成的机动曲线对优先非机动几何执行原有重叠/适用净距检查，保留几何并将冲突标记在机动结果上。
+void auditPrioritizedNonmotorConflicts(const IntersectionInput& input,
+    const std::vector<ConnectivityCurve>& nonmotor_curves,
+    std::vector<ConnectivityCurve>& motor_curves, const NonmotorConifg& config = {});
 
 }  // namespace isg

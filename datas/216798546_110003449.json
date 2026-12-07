@@ -1119,7 +1119,7 @@
                 ]
             },
             "id": "1",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 2
         },
         {
@@ -1258,7 +1258,7 @@
                 ]
             },
             "id": "2",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 2
         },
         {
@@ -1347,7 +1347,7 @@
                 ]
             },
             "id": "3",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 2
         },
         {
@@ -1491,7 +1491,7 @@
                 ]
             },
             "id": "4",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -1645,7 +1645,7 @@
                 ]
             },
             "id": "5",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -1804,7 +1804,7 @@
                 ]
             },
             "id": "6",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -1983,7 +1983,7 @@
                 ]
             },
             "id": "7",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 1
         },
         {
@@ -2137,7 +2137,7 @@
                 ]
             },
             "id": "8",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -2281,7 +2281,7 @@
                 ]
             },
             "id": "9",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -2420,7 +2420,7 @@
                 ]
             },
             "id": "10",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -2549,7 +2549,7 @@
                 ]
             },
             "id": "11",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 4
         },
         {
@@ -2768,7 +2768,7 @@
                 ]
             },
             "id": "12",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -2987,7 +2987,7 @@
                 ]
             },
             "id": "13",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -3206,7 +3206,7 @@
                 ]
             },
             "id": "14",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 3
         },
         {
@@ -3320,7 +3320,7 @@
                 ]
             },
             "id": "15",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -3424,7 +3424,7 @@
                 ]
             },
             "id": "16",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -3518,7 +3518,7 @@
                 ]
             },
             "id": "17",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 4
         },
         {
@@ -3612,7 +3612,7 @@
                 ]
             },
             "id": "18",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 2
         },
         {
@@ -3811,7 +3811,7 @@
                 ]
             },
             "id": "19",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -4010,7 +4010,7 @@
                 ]
             },
             "id": "20",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -4209,7 +4209,7 @@
                 ]
             },
             "id": "21",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -4408,7 +4408,7 @@
                 ]
             },
             "id": "22",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 3
         },
         {
@@ -4567,7 +4567,7 @@
                 ]
             },
             "id": "23",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -4731,7 +4731,7 @@
                 ]
             },
             "id": "24",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -4930,7 +4930,7 @@
                 ]
             },
             "id": "25",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 1
         },
         {
@@ -5104,7 +5104,7 @@
                 ]
             },
             "id": "26",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -5283,7 +5283,7 @@
                 ]
             },
             "id": "27",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -5487,7 +5487,7 @@
                 ]
             },
             "id": "28",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 1
         },
         {
@@ -5681,7 +5681,7 @@
                 ]
             },
             "id": "30",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -5875,7 +5875,7 @@
                 ]
             },
             "id": "29",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -6064,7 +6064,7 @@
                 ]
             },
             "id": "32",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 3
         },
         {
@@ -6258,7 +6258,7 @@
                 ]
             },
             "id": "31",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -6402,7 +6402,7 @@
                 ]
             },
             "id": "33",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 2
         },
         {
@@ -6546,7 +6546,7 @@
                 ]
             },
             "id": "34",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 2
         },
         {
@@ -6690,7 +6690,7 @@
                 ]
             },
             "id": "35",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 2
         },
         {
@@ -6784,7 +6784,7 @@
                 ]
             },
             "id": "36",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 2
         },
         {
@@ -6883,7 +6883,7 @@
                 ]
             },
             "id": "39",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 4
         },
         {
@@ -7002,7 +7002,7 @@
                 ]
             },
             "id": "37",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -7116,7 +7116,7 @@
                 ]
             },
             "id": "38",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -7330,7 +7330,7 @@
                 ]
             },
             "id": "40",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -7544,7 +7544,7 @@
                 ]
             },
             "id": "41",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 3
         },
         {
@@ -7758,7 +7758,7 @@
                 ]
             },
             "id": "42",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 3
         },
         {
@@ -7902,7 +7902,7 @@
                 ]
             },
             "id": "44",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -8036,7 +8036,7 @@
                 ]
             },
             "id": "45",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -8165,7 +8165,7 @@
                 ]
             },
             "id": "46",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 4
         },
         {
@@ -8279,7 +8279,7 @@
                 ]
             },
             "id": "47",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 4
         },
         {
@@ -8433,7 +8433,7 @@
                 ]
             },
             "id": "48",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -8592,7 +8592,7 @@
                 ]
             },
             "id": "49",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -8761,7 +8761,7 @@
                 ]
             },
             "id": "50",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 1
         },
         {
@@ -8945,7 +8945,7 @@
                 ]
             },
             "id": "51",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 1
         },
         {
@@ -9079,7 +9079,7 @@
                 ]
             },
             "id": "52",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 2
         },
         {
@@ -9213,7 +9213,7 @@
                 ]
             },
             "id": "53",
-            "lane_type": 0,
+            "motor_lane": 1,
             "turn_type": 2
         },
         {
@@ -9307,7 +9307,7 @@
                 ]
             },
             "id": "54",
-            "lane_type": 1,
+            "motor_lane": 0,
             "turn_type": 2
         }
     ],
@@ -25828,8 +25828,9 @@
             "groupId": "43101812",
             "id": "43105916",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "214",
             "width": 3.5
         },
@@ -26012,8 +26013,9 @@
             "groupId": "234",
             "id": "43105965",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "313",
             "width": 3.5
         },
@@ -26271,8 +26273,9 @@
             "groupId": "43101812",
             "id": "43105917",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "214",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "307",
             "width": 3.5
         },
@@ -26455,8 +26458,9 @@
             "groupId": "234",
             "id": "43105965",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "313",
             "width": 3.5
         },
@@ -26829,8 +26833,9 @@
             "groupId": "43101812",
             "id": "43105918",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "307",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101805",
             "width": 3.5
         },
@@ -27153,8 +27158,9 @@
             "groupId": "234",
             "id": "43105967",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "314",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "315",
             "width": 3.5
         },
@@ -27222,8 +27228,9 @@
             "groupId": "43103050",
             "id": "43105972",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101587",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101602",
             "width": 3.5
         },
@@ -27406,8 +27413,9 @@
             "groupId": "234",
             "id": "43105965",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "313",
             "width": 3.5
         },
@@ -27495,8 +27503,9 @@
             "groupId": "43103050",
             "id": "43105973",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101602",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101599",
             "width": 3.5
         },
@@ -27679,8 +27688,9 @@
             "groupId": "234",
             "id": "43105965",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "313",
             "width": 3.5
         },
@@ -27758,8 +27768,9 @@
             "groupId": "43103050",
             "id": "43105974",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101599",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101597",
             "width": 3.5
         },
@@ -27942,8 +27953,9 @@
             "groupId": "234",
             "id": "43105965",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "313",
             "width": 3.5
         },
@@ -28016,8 +28028,9 @@
             "groupId": "43103050",
             "id": "43105975",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101597",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101605",
             "width": 3.5
         },
@@ -28340,8 +28353,9 @@
             "groupId": "234",
             "id": "43105967",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "314",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "315",
             "width": 3.5
         },
@@ -28424,8 +28438,9 @@
             "groupId": "43187614",
             "id": "43187985",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187492",
             "width": 3.5
         },
@@ -28633,8 +28648,9 @@
             "groupId": "234",
             "id": "43105966",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "313",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "314",
             "width": 3.5
         },
@@ -28757,8 +28773,9 @@
             "groupId": "43187614",
             "id": "43187986",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187492",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187487",
             "width": 3.5
         },
@@ -28966,8 +28983,9 @@
             "groupId": "234",
             "id": "43105966",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "313",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "314",
             "width": 3.5
         },
@@ -29050,8 +29068,9 @@
             "groupId": "43187614",
             "id": "43187987",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187487",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187495",
             "width": 3.5
         },
@@ -29259,8 +29278,9 @@
             "groupId": "234",
             "id": "43105966",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "313",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "314",
             "width": 3.5
         },
@@ -29343,8 +29363,9 @@
             "groupId": "43187614",
             "id": "43188558",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187495",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187489",
             "width": 3.5
         },
@@ -29667,8 +29688,9 @@
             "groupId": "234",
             "id": "43105967",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "314",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "315",
             "width": 3.5
         },
@@ -29691,8 +29713,9 @@
             "groupId": "43247800",
             "id": "43248037",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247755",
             "width": 3.5
         },
@@ -29875,8 +29898,9 @@
             "groupId": "234",
             "id": "43105965",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "313",
             "width": 3.5
         },
@@ -29899,8 +29923,9 @@
             "groupId": "43247800",
             "id": "43248038",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247755",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247757",
             "width": 3.5
         },
@@ -30108,8 +30133,9 @@
             "groupId": "234",
             "id": "43105966",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "313",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "314",
             "width": 3.5
         },
@@ -30132,8 +30158,9 @@
             "groupId": "43247800",
             "id": "43248039",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247757",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247763",
             "width": 3.5
         },
@@ -30456,8 +30483,9 @@
             "groupId": "234",
             "id": "43105967",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "314",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "315",
             "width": 3.5
         },
@@ -30640,8 +30668,9 @@
             "groupId": "43101812",
             "id": "43105916",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "214",
             "width": 3.5
         },
@@ -30709,8 +30738,9 @@
             "groupId": "43103049",
             "id": "43106136",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101591",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101612",
             "width": 3.5
         },
@@ -30968,8 +30998,9 @@
             "groupId": "43101812",
             "id": "43105917",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "214",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "307",
             "width": 3.5
         },
@@ -31037,8 +31068,9 @@
             "groupId": "43103049",
             "id": "43106136",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101591",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101612",
             "width": 3.5
         },
@@ -31411,8 +31443,9 @@
             "groupId": "43101812",
             "id": "43105918",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "307",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101805",
             "width": 3.5
         },
@@ -31480,8 +31513,9 @@
             "groupId": "43103049",
             "id": "43106137",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101612",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101598",
             "width": 3.5
         },
@@ -31554,8 +31588,9 @@
             "groupId": "43103050",
             "id": "43105975",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101597",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101605",
             "width": 3.5
         },
@@ -31623,8 +31658,9 @@
             "groupId": "43103049",
             "id": "43106137",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101612",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101598",
             "width": 3.5
         },
@@ -31707,8 +31743,9 @@
             "groupId": "43187614",
             "id": "43187985",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187492",
             "width": 3.5
         },
@@ -31781,8 +31818,9 @@
             "groupId": "43103049",
             "id": "43106134",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101589",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101595",
             "width": 3.5
         },
@@ -31905,8 +31943,9 @@
             "groupId": "43187614",
             "id": "43187986",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187492",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187487",
             "width": 3.5
         },
@@ -31974,8 +32013,9 @@
             "groupId": "43103049",
             "id": "43106135",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101595",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101591",
             "width": 3.5
         },
@@ -32058,8 +32098,9 @@
             "groupId": "43187614",
             "id": "43187987",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187487",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187495",
             "width": 3.5
         },
@@ -32127,8 +32168,9 @@
             "groupId": "43103049",
             "id": "43106136",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101591",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101612",
             "width": 3.5
         },
@@ -32211,8 +32253,9 @@
             "groupId": "43187614",
             "id": "43188558",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187495",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187489",
             "width": 3.5
         },
@@ -32280,8 +32323,9 @@
             "groupId": "43103049",
             "id": "43106137",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101612",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101598",
             "width": 3.5
         },
@@ -32304,8 +32348,9 @@
             "groupId": "43247800",
             "id": "43248037",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247755",
             "width": 3.5
         },
@@ -32373,8 +32418,9 @@
             "groupId": "43103049",
             "id": "43106133",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101587",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101589",
             "width": 3.5
         },
@@ -32397,8 +32443,9 @@
             "groupId": "43247800",
             "id": "43248038",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247755",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247757",
             "width": 3.5
         },
@@ -32466,8 +32513,9 @@
             "groupId": "43103049",
             "id": "43106133",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101587",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101589",
             "width": 3.5
         },
@@ -32490,8 +32538,9 @@
             "groupId": "43247800",
             "id": "43248039",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247757",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247763",
             "width": 3.5
         },
@@ -32559,8 +32608,9 @@
             "groupId": "43103049",
             "id": "43106137",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101612",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101598",
             "width": 3.5
         },
@@ -32743,8 +32793,9 @@
             "groupId": "43101812",
             "id": "43105916",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "214",
             "width": 3.5
         },
@@ -32827,8 +32878,9 @@
             "groupId": "43187218",
             "id": "43187513",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187169",
             "width": 3.5
         },
@@ -33086,8 +33138,9 @@
             "groupId": "43101812",
             "id": "43105917",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "214",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "307",
             "width": 3.5
         },
@@ -33170,8 +33223,9 @@
             "groupId": "43187218",
             "id": "43187513",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187169",
             "width": 3.5
         },
@@ -33544,8 +33598,9 @@
             "groupId": "43101812",
             "id": "43105918",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "307",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101805",
             "width": 3.5
         },
@@ -33628,8 +33683,9 @@
             "groupId": "43187218",
             "id": "43187517",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187173",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187175",
             "width": 3.5
         },
@@ -33717,8 +33773,9 @@
             "groupId": "43103050",
             "id": "43105973",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101602",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101599",
             "width": 3.5
         },
@@ -33806,8 +33863,9 @@
             "groupId": "43187218",
             "id": "43187515",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187167",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187171",
             "width": 3.5
         },
@@ -33875,8 +33933,9 @@
             "groupId": "43103050",
             "id": "43105972",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101587",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101602",
             "width": 3.5
         },
@@ -33969,8 +34028,9 @@
             "groupId": "43187218",
             "id": "43187516",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187169",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187167",
             "width": 3.5
         },
@@ -34043,8 +34103,9 @@
             "groupId": "43103050",
             "id": "43105975",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101597",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101605",
             "width": 3.5
         },
@@ -34127,8 +34188,9 @@
             "groupId": "43187218",
             "id": "43187517",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187173",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187175",
             "width": 3.5
         },
@@ -34206,8 +34268,9 @@
             "groupId": "43103050",
             "id": "43105974",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101599",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101597",
             "width": 3.5
         },
@@ -34300,8 +34363,9 @@
             "groupId": "43187218",
             "id": "43187518",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187171",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187173",
             "width": 3.5
         },
@@ -34384,8 +34448,9 @@
             "groupId": "43187614",
             "id": "43187985",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187492",
             "width": 3.5
         },
@@ -34468,8 +34533,9 @@
             "groupId": "43187218",
             "id": "43187513",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187169",
             "width": 3.5
         },
@@ -34592,8 +34658,9 @@
             "groupId": "43187614",
             "id": "43187986",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187492",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187487",
             "width": 3.5
         },
@@ -34676,8 +34743,9 @@
             "groupId": "43187218",
             "id": "43187513",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187169",
             "width": 3.5
         },
@@ -34760,8 +34828,9 @@
             "groupId": "43187614",
             "id": "43187987",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187487",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187495",
             "width": 3.5
         },
@@ -34844,8 +34913,9 @@
             "groupId": "43187218",
             "id": "43187513",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187169",
             "width": 3.5
         },
@@ -34928,8 +34998,9 @@
             "groupId": "43187614",
             "id": "43188558",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187495",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187489",
             "width": 3.5
         },
@@ -35012,8 +35083,9 @@
             "groupId": "43187218",
             "id": "43187517",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187173",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187175",
             "width": 3.5
         },
@@ -35036,8 +35108,9 @@
             "groupId": "43247800",
             "id": "43248039",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247757",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247763",
             "width": 3.5
         },
@@ -35120,8 +35193,9 @@
             "groupId": "43187218",
             "id": "43187517",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187173",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187175",
             "width": 3.5
         },
@@ -35144,8 +35218,9 @@
             "groupId": "43247800",
             "id": "43248037",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247755",
             "width": 3.5
         },
@@ -35238,8 +35313,9 @@
             "groupId": "43187218",
             "id": "43187518",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187171",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187173",
             "width": 3.5
         },
@@ -35262,8 +35338,9 @@
             "groupId": "43247800",
             "id": "43248038",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247755",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247757",
             "width": 3.5
         },
@@ -35356,8 +35433,9 @@
             "groupId": "43187218",
             "id": "43187518",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187171",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187173",
             "width": 3.5
         },
@@ -35540,8 +35618,9 @@
             "groupId": "43101812",
             "id": "43105916",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "1002637",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "214",
             "width": 3.5
         },
@@ -35564,8 +35643,9 @@
             "groupId": "43247785",
             "id": "43248034",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247752",
             "width": 3.5
         },
@@ -35823,8 +35903,9 @@
             "groupId": "43101812",
             "id": "43105917",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "214",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "307",
             "width": 3.5
         },
@@ -35847,8 +35928,9 @@
             "groupId": "43247785",
             "id": "43248035",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247752",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247750",
             "width": 3.5
         },
@@ -36221,8 +36303,9 @@
             "groupId": "43101812",
             "id": "43105918",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "307",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101805",
             "width": 3.5
         },
@@ -36245,8 +36328,9 @@
             "groupId": "43247785",
             "id": "43248036",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247750",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247760",
             "width": 3.5
         },
@@ -36314,8 +36398,9 @@
             "groupId": "43103050",
             "id": "43105972",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101587",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101602",
             "width": 3.5
         },
@@ -36338,8 +36423,9 @@
             "groupId": "43247785",
             "id": "43248035",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247752",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247750",
             "width": 3.5
         },
@@ -36427,8 +36513,9 @@
             "groupId": "43103050",
             "id": "43105973",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101602",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101599",
             "width": 3.5
         },
@@ -36451,8 +36538,9 @@
             "groupId": "43247785",
             "id": "43248035",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247752",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247750",
             "width": 3.5
         },
@@ -36530,8 +36618,9 @@
             "groupId": "43103050",
             "id": "43105974",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43101599",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43101597",
             "width": 3.5
         },
@@ -36554,8 +36643,9 @@
             "groupId": "43247785",
             "id": "43248035",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247752",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247750",
             "width": 3.5
         },
@@ -36628,8 +36718,9 @@
             "groupId": "43103050",
             "id": "43105975",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43101597",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43101605",
             "width": 3.5
         },
@@ -36652,8 +36743,9 @@
             "groupId": "43247785",
             "id": "43248036",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247750",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247760",
             "width": 3.5
         },
@@ -36736,8 +36828,9 @@
             "groupId": "43187614",
             "id": "43187985",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187165",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187492",
             "width": 3.5
         },
@@ -36760,8 +36853,9 @@
             "groupId": "43247785",
             "id": "43248034",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247752",
             "width": 3.5
         },
@@ -36884,8 +36978,9 @@
             "groupId": "43187614",
             "id": "43187986",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187492",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187487",
             "width": 3.5
         },
@@ -36908,8 +37003,9 @@
             "groupId": "43247785",
             "id": "43248034",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247752",
             "width": 3.5
         },
@@ -36992,8 +37088,9 @@
             "groupId": "43187614",
             "id": "43187987",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43187487",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43187495",
             "width": 3.5
         },
@@ -37016,8 +37113,9 @@
             "groupId": "43247785",
             "id": "43248034",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247752",
             "width": 3.5
         },
@@ -37100,8 +37198,9 @@
             "groupId": "43187614",
             "id": "43188558",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43187495",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43187489",
             "width": 3.5
         },
@@ -37124,8 +37223,9 @@
             "groupId": "43247785",
             "id": "43248036",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247750",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247760",
             "width": 3.5
         },
@@ -37148,8 +37248,9 @@
             "groupId": "43247800",
             "id": "43248037",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247755",
             "width": 3.5
         },
@@ -37172,8 +37273,9 @@
             "groupId": "43247785",
             "id": "43248034",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247752",
             "width": 3.5
         },
@@ -37196,8 +37298,9 @@
             "groupId": "43247800",
             "id": "43248038",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247755",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247757",
             "width": 3.5
         },
@@ -37220,8 +37323,9 @@
             "groupId": "43247785",
             "id": "43248034",
             "laneOrder": -1,
+            "lane_type": 1,
             "left_edge_id": "43247754",
-            "motoway": true,
+            "motor_lane": 1,
             "right_edge_id": "43247752",
             "width": 3.5
         },
@@ -37244,8 +37348,9 @@
             "groupId": "43247800",
             "id": "43248039",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247757",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247763",
             "width": 3.5
         },
@@ -37268,8 +37373,9 @@
             "groupId": "43247785",
             "id": "43248036",
             "laneOrder": -1,
+            "lane_type": 14,
             "left_edge_id": "43247750",
-            "motoway": true,
+            "motor_lane": 0,
             "right_edge_id": "43247760",
             "width": 3.5
         }

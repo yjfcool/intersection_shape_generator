@@ -2,8 +2,11 @@
 #include "curve/hermite_init.h"
 #include "curve/curve_utils.h"
 #include "constraints/boundary_safety.h"
+#include "constraints/constraint_evaluator.h"
 #include "constraints/fence_check.h"
+#include "constraints/lane_mouth_constraint.h"
 #include "constraints/road_edge_clearance.h"
+#include "constraints/shape_constraint.h"
 #include "utils.h"
 #include "optimizer/sdf_field.h"
 #include "constraints/infeasibility_detector.h"
@@ -20,6 +23,13 @@
 #include "generation/uturn_shape.h"
 #include "generation/segmented_uturn_candidate_search.h"
 #include "generation/curve_processing.h"
+#include "generation/straight_family_template.h"
+#include "generation/joint_candidate_search.h"
+#include "generation/reference_channel.h"
+#include "generation/ordinary_lead_candidate.h"
+#include "generation/ordered_fan_initializer.h"
+#include "generation/road_edge_bend_candidates.h"
+#include "geometry/predicates.h"
 #include "generation/repair_and_audit.h"
 #include "toolkits/toolkits.h"
 #include "preprocessing/uturn_family_builder.h"
@@ -35,6 +45,7 @@
 #include <functional>
 #include <queue>
 #include <string>
+#include <tuple>
 
 namespace isg {
 
@@ -327,7 +338,7 @@ static bool curveRawIntersectsAnyBoundary(
 }
 
 // 三段式 U-turn 的首尾直行段可能位于短 RoadEdge 的中心反侧，但仍在
-// 合法进入/退出车道内。这里仅判真实非端点相交；RoadEdge 的 1m 净距
+// 合法进入/退出车道内。这里仅判真实非端点相交；RoadEdge 的名义净距及端点动态阈值
 // 由 roadEdgeClearanceViolation 独立检查，不能用短边延长线的 outside 判定替代真实穿越。
 // 对三段式 U-turn 使用真实线段穿越判定，对其它曲线复用常规 BoundarySafety
 // 规则；这样既允许合法首尾直行段，也不会放宽中间掉头弧的边界约束。
@@ -419,14 +430,18 @@ std::vector<SiblingCurve> ConnectivityGenerationSession::buildSiblings(
 // 沿曲线按弧长自适应采样并返回最小 signed distance field 值。
 // 采样数量限制在固定范围内，以在障碍物安全性和单连接生成耗时之间取得平衡；
 // 无效 SDF 返回正的大值，表示该检查无法发现障碍物穿透。
-static double minSDFAlongCurveAdaptive(const BezierCurve& curve, const SDFField& sdf) {
+static double minSDFAlongCurveAdaptive(const BezierCurve& curve, const SDFField& sdf,
+                                      bool stop_at_negative = false) {
     if (!sdf.valid())
         return 1e18;
     // 性能优化: 上限从320降至100
     int n = std::max(20, std::min(100, (int)std::ceil(curve.arcLength() / 0.30) + 1));
     double m = 1e18;
-    for (const auto& pt : curve.sampleByArcLength(n))
+    for (const auto& pt : curve.sampleByArcLength(n)) {
         m = std::min(m, sdf.queryWithGrad(pt).first);
+        // 纯准入调用只关心是否进入禁区；评分/审计默认仍取完整最小值。
+        if (stop_at_negative && m < 0.0) break;
+    }
     return m;
 }
 // 前置声明：使用障碍物硬几何检查曲线是否命中障碍物，并可返回命中点。
@@ -453,6 +468,9 @@ void ConnectivityGenerationSession::validate(
         int n = std::max(20, std::min(80, (int)std::ceil(c.arcLength() / 0.25) + 1));
         audit.update_fence_overflow = true;
         audit.max_fence_overflow = curveFenceOverflow(c, input.area.geometry, n);
+        // 面外是产品硬约束。curveInsideFence 与 overflow 使用相同的连接点
+        // 舍入容差，避免仅因端点坐标精度把合法挂接误判为越界。
+        audit.fence_violation = !curveInsideFence(c, input.area.geometry, n);
     }
     audit.self_intersection = curveSelfIntersectsBusiness(c, 1.0);
 
@@ -484,16 +502,13 @@ void ConnectivityGenerationSession::validate(
     audit.boundary_intersection = boundary_cross;
 
     bool road_edge_clearance_violation =
-        roadEdgeClearanceViolation(c, input.boundaries, input.mode) > 0.05;
+        roadEdgeClearanceViolation(c, input.boundaries, input.mode) >
+        kRoadEdgeClearanceRoundingTol;
     audit.road_edge_clearance_violation = road_edge_clearance_violation;
     bool ordinary_single_axis_violation = false;
-    bool ordinary_single_nonphysical =
-        !is_conn_uturn && c.numSegments() == 1 &&
-        ms >= -0.05 && cc.violation.max_fence_overflow <= 0.05 &&
-        !boundary_cross && !road_edge_clearance_violation;
-    if (ordinary_single_nonphysical &&
+    if (!is_conn_uturn && c.numSegments() == 1 &&
         !ordinarySingleCubicControlsValid(
-            c, p0_v, t0_v, p1_v, t1_v, 1e-5, false)) {
+            c, p0_v, t0_v, p1_v, t1_v, 1e-5, true, cc.turn_type)) {
         ordinary_single_axis_violation = true;
     }
     audit.ordinary_single_axis_violation = ordinary_single_axis_violation;
@@ -521,9 +536,10 @@ static std::unordered_map<ConnId, BezierCurve> curveMapFromResults(
     return curves;
 }
 
-// 判断连接是否携带至少两个点的固有几何形态，可用于构造固定形态曲线。
+// 只有输入显式 fixed_shape=1 且携带至少两个几何点，才具有可保留的固定形态。
+// fixed_shape=0 的 geometry 是历史/参考点列，不参与固定保留或自然候选阻塞。
 static bool hasFixedGeometry(const Connectivity& conn) {
-    return conn.geometry.points.size() >= 2;
+    return conn.fixed_shape && conn.geometry.points.size() >= 2;
 }
 
 /// 将固有形态转为BezierCurve
@@ -536,7 +552,7 @@ static ConnectivityCurve makeFixedGeometryCurve(
     cc.entry_lane_id = conn.entry_lane_id;
     cc.exit_lane_id = conn.exit_lane_id;
     cc.turn_type = conn.turn_type;
-    cc.lane_type = conn.lane_type;
+    cc.motor_lane = conn.motor_lane;
     cc.geometry = conn.geometry;
     cc.fixed_shape = conn.fixed_shape;
     BezierCurve curve = FixedShapeInitializer().build(conn);
@@ -557,16 +573,20 @@ static ConnectivityCurve makeFixedGeometryCurve(
     return cc;
 }
 
-// 构造固定几何的临时曲线并检查其是否穿越任一障碍物。
-// 用于决定该 fixed shape 是否必须降级为可重新生成的普通连接。
-static bool fixedGeometryHitsObstacle(
+// 显式固定输入点列只有同时满足障碍、Boundary/RoadEdge及输入面才可保留。
+// 安全岛临时不作为障碍后，不能把穿边/越面的旧点列误当成受保护固定形态。
+static bool fixedGeometryHasPhysicalRisk(
     const Connectivity& conn, const IntersectionInput& input) {
     if (!hasFixedGeometry(conn))
         return false;
     BezierCurve curve = FixedShapeInitializer().build(conn);
     if (curve.empty())
         return false;
-    return curveIntersectsObstacles(curve, input.obstacles, nullptr);
+    if (curveIntersectsObstacles(curve, input.obstacles, nullptr)) return true;
+    const auto boundary = curveBoundarySafetyForInput(curve, input, 128);
+    return boundary.intersects || boundary.outside_road_edge ||
+        roadEdgeClearanceViolation(curve, input.boundaries, input.mode) > 0.0 ||
+        !curveInsideFence(curve, input.area.geometry, 128);
 }
 
 // 前置声明：判断两条曲线是否存在必须修复的同簇相交或贴合。
@@ -667,100 +687,6 @@ static double distToSampledEndpoints(const Vec2d& pt, const SampledCurve& a, con
     d = std::min(d, (pt - b.start).norm());
     d = std::min(d, (pt - b.end).norm());
     return d;
-}
-
-// 对两条采样曲线执行带业务端点豁免的线段相交检查，并可选检测近距离平行贴合。
-// 返回 true 表示存在端点容差之外的交叉或重叠，并可写出冲突位置。
-//
-// 分块剪枝说明：内层用 b 的分块粗包围盒整段跳过与当前 a 段必然分离的区间。
-// 判据与逐段的 max<min 分离判断完全一致（BoundingBox2d::intersects 用闭区间），
-// 所以跳过的都是原本也会被 continue 的配对；i、j 仍按升序访问，写出的首个
-// 冲突位置与逐段遍历一致。
-static bool sampledCurvesIntersectBusiness(
-    const SampledCurve& a, const SampledCurve& b, double endpoint_tol,
-    Vec2d* out = nullptr, bool detect_near_overlap = false) {
-    if (a.pts.size() < 2 || b.pts.size() < 2 || !a.bbox.intersects(b.bbox))
-        return false;
-    const int na = static_cast<int>(a.pts.size()) - 1;
-    const int nb = static_cast<int>(b.pts.size()) - 1;
-    const bool has_boxes = a.segment_boxes.size() == a.pts.size() - 1 &&
-        b.segment_boxes.size() == b.pts.size() - 1;
-    const bool has_blocks = has_boxes &&
-        b.block_boxes.size() ==
-            static_cast<std::size_t>((nb + kSampleBlockSize - 1) / kSampleBlockSize) &&
-        a.block_boxes.size() ==
-            static_cast<std::size_t>((na + kSampleBlockSize - 1) / kSampleBlockSize);
-    const int nblock = has_blocks ? static_cast<int>(b.block_boxes.size()) : 1;
-    for (int ai = 0; ai < na; ++ai) {
-        if (has_blocks) {
-            // a 侧整块与 b 的总包围盒分离时，跳过该块的全部 a 段。
-            if ((ai % kSampleBlockSize) == 0 &&
-                !a.block_boxes[ai / kSampleBlockSize].intersects(b.bbox)) {
-                ai += kSampleBlockSize - 1;
-                continue;
-            }
-            if (!a.segment_boxes[ai].intersects(b.bbox))
-                continue;
-        }
-        for (int blk = 0; blk < nblock; ++blk) {
-            int bi_begin = 0;
-            int bi_end = nb;
-            if (has_blocks) {
-                if (!a.segment_boxes[ai].intersects(b.block_boxes[blk]))
-                    continue;
-                bi_begin = blk * kSampleBlockSize;
-                bi_end = std::min(nb, bi_begin + kSampleBlockSize);
-            }
-            for (int bi = bi_begin; bi < bi_end; ++bi) {
-                if (has_boxes &&
-                    !a.segment_boxes[ai].intersects(b.segment_boxes[bi]))
-                    continue;
-                const Vec2d& a0 = a.pts[ai];
-                const Vec2d& a1 = a.pts[ai + 1];
-                const Vec2d& b0 = b.pts[bi];
-                const Vec2d& b1 = b.pts[bi + 1];
-                if (std::max(a0.x(), a1.x()) < std::min(b0.x(), b1.x()) ||
-                    std::max(b0.x(), b1.x()) < std::min(a0.x(), a1.x()) ||
-                    std::max(a0.y(), a1.y()) < std::min(b0.y(), b1.y()) ||
-                    std::max(b0.y(), b1.y()) < std::min(a0.y(), a1.y()))
-                    continue;
-                const Vec2d amid = a.segment_midpoints.size() == a.pts.size() - 1
-                    ? a.segment_midpoints[ai]
-                    : 0.5 * (a0 + a1);
-                const Vec2d bmid = b.segment_midpoints.size() == b.pts.size() - 1
-                    ? b.segment_midpoints[bi]
-                    : 0.5 * (b0 + b1);
-                if ((amid - bmid).squaredNorm() > 900.0)
-                    continue;
-                Vec2d isect;
-                if (!segmentsIntersect(a0, a1, b0, b1, &isect)) {
-                    if (!detect_near_overlap)
-                        continue;
-                    Vec2d ad = a1 - a0;
-                    Vec2d bd = b1 - b0;
-                    if (ad.norm() < 1e-8 || bd.norm() < 1e-8)
-                        continue;
-                    if (std::abs(ad.normalized().dot(bd.normalized())) < 0.96)
-                        continue;
-                    double near_dist = std::min({
-                        pointToSegment(a0, b0, b1).first,
-                        pointToSegment(a1, b0, b1).first,
-                        pointToSegment(b0, a0, a1).first,
-                        pointToSegment(b1, a0, a1).first
-                    });
-                    if (near_dist > 0.18)
-                        continue;
-                    isect = 0.5 * (amid + bmid);
-                }
-                if (distToSampledEndpoints(isect, a, b) <= endpoint_tol)
-                    continue;
-                if (out)
-                    *out = isect;
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 // 统计一条采样曲线与兄弟采样曲线的约束交叉数，可跳过结构性交叉豁免项。
@@ -1081,6 +1007,9 @@ static bool sharedTurnStraightConvergenceOnly(
 static bool curvesHaveForbiddenSameClusterIntersection(
     const BezierCurve& a, const BezierCurve& b, double endpoint_tol,
     bool /*allow_merge_funnel*/) {
+    // 同向横移扇出还须保持整族控制把手次序；逐条修复不得破坏已建立的单调序列。
+    if (parallelFanHandlesOutOfOrder(a,b)) return true;
+
     // StructuralCross 只在调用方根据 CurvePair 拓扑关系跳过；几何层不再根据
     // 曲线形态推断任何结构性豁免。除真实首/尾连接点误差外，相交与重叠均违规。
     return curvesIntersectBusiness(a, b, endpoint_tol);
@@ -1219,13 +1148,13 @@ static bool naturalCubicHitsObstacle(
     return sdf.valid() && minSDFAlongCurveAdaptive(trial, sdf) < 0.0;
 }
 
-// 采样曲线内部点并测量其到所有 RoadEdge 的净距，逐点按"该点可达净距下限"折算亏欠。
-// 仅跳过曲线真实首/尾连接点的浮点误差，连接点之后的贴合、重叠和近边缘段都必须参与
-// 净距评估；可达下限由连接点自身净距与端点切向共同决定，详见
+// 采样曲线内部点并测量其到所有 RoadEdge 的净距。首尾连接点决定整条曲线的有效阈值；
+// 仅跳过曲线真实首/尾连接点的浮点误差，其余位置均按同一阈值计算净距亏欠，详见
 // `constraints/road_edge_clearance.h`。
 static RoadEdgeClearanceMeasure measureRoadEdgeClearanceAlongCurve(
     const BezierCurve& curve, const std::vector<Boundary>& boundaries,
-    double clearance, double endpoint_skip = kConnectionPointTolerance) {
+    double clearance, double endpoint_skip = kConnectionPointTolerance,
+    bool stop_on_hard_violation = false) {
     RoadEdgeClearanceMeasure measure;
     if (curve.empty() || boundaries.empty())
         return measure;
@@ -1268,10 +1197,8 @@ static RoadEdgeClearanceMeasure measureRoadEdgeClearanceAlongCurve(
     const double inf = std::numeric_limits<double>::infinity();
     measure.start_distance = nearestEdge(curve.startPt(), inf);
     measure.end_distance = nearestEdge(curve.endPt(), inf);
-    const Vec2d start_tan = curve.startTan().norm() > 1e-12
-        ? curve.startTan().normalized() : Vec2d(1, 0);
-    const Vec2d end_tan = curve.endTan().norm() > 1e-12
-        ? curve.endTan().normalized() : Vec2d(1, 0);
+    measure.required_clearance = roadEdgeClearanceForEndpoints(
+        clearance, measure.start_distance, measure.end_distance);
     for (auto& pt : samples) {
         const double to_start = (pt - curve.startPt()).norm();
         const double to_end = (pt - curve.endPt()).norm();
@@ -1285,29 +1212,20 @@ static RoadEdgeClearanceMeasure measureRoadEdgeClearanceAlongCurve(
             measure.minimum = distance;
             measure.location = pt;
         }
-        if (distance >= clearance)
-            continue;
-        const bool near_start = to_start <= to_end;
-        const double span = near_start ? to_start : to_end;
-        double ray_distance = -1.0;
-        if (roadEdgeClearanceNeedsFloor(span)) {
-            const Vec2d origin = near_start ? curve.startPt() : curve.endPt();
-            const Vec2d direction = near_start ? start_tan : -end_tan;
-            ray_distance = nearestEdge(origin + direction * span, inf);
-        }
-        const double floor_value = roadEdgeClearanceFloor(
-            clearance, span, ray_distance);
-        if (floor_value - distance > measure.deficit) {
-            measure.deficit = floor_value - distance;
+        if (measure.required_clearance - distance > measure.deficit) {
+            measure.deficit = measure.required_clearance - distance;
             measure.deficit_location = pt;
         }
+        // 候选准入只使用是否越过硬阈值；找到见证即可返回。评分及报告
+        // 默认仍扫描全曲线，保持最小净距、最大亏欠及其位置完整不变。
+        if (stop_on_hard_violation && measure.deficit > kRoadEdgeClearanceRoundingTol)
+            return measure;
     }
     return measure;
 }
 
-// 将曲线到 RoadEdge 的净距转换为当前 mode 下可归责于曲线的净距违规量。
-// 无需净距约束或没有有效边界时返回零。端点邻域的亏欠若完全由连接点位置强制，
-// 则不计入违规——否则生成侧会为一笔还不掉的账把每个候选都判成物理风险。
+// 将曲线到 RoadEdge 的净距转换为当前 mode 下的净距违规量。首尾端点距离只用于
+// 确定整条曲线的阈值；端点之外的所有位置均按同一个阈值判定。
 static double roadEdgeClearanceViolation(
     const BezierCurve& curve, const std::vector<Boundary>& boundaries, int mode) {
     double clearance = roadEdgeAvoidanceClearanceForMode(mode);
@@ -1315,10 +1233,7 @@ static double roadEdgeClearanceViolation(
         return 0.0;
     const RoadEdgeClearanceMeasure measure =
         measureRoadEdgeClearanceAlongCurve(curve, boundaries, clearance);
-    // 端点强制亏欠由 roadEdgeClearanceDeficit() 的统一 floor 判定处理。
-    // 生成阶段不能根据边缘首端的局部几何另行豁免，否则候选会通过
-    // assessCurveRisk()，却在最终 ConstraintEvaluator 中再次触发 mode=2
-    // 的非端点 1m 清距错误。
+    // 动态阈值由测量函数根据两端点距离统一计算，并与最终审计使用同一口径。
     return roadEdgeClearanceDeficit(measure, clearance);
 }
 
@@ -1328,8 +1243,8 @@ static double boundaryAvoidancePenalty(
     const BezierCurve& curve, const IntersectionInput& input,
     bool is_uturn = false) {
     double penalty = roadEdgeClearanceViolation(curve, input.boundaries, input.mode);
-    // 所有mode都禁止与Boundary贴合、重叠或相交；mode=2在此基础上
-    // 额外要求RoadEdge非端点1m净距。
+    // 所有mode都禁止与Boundary贴合、重叠或相交；mode=2默认要求RoadEdge非端点1m净距，
+    // 首尾端点低于1m时由统一规则降低整条曲线的净距阈值。
     if ((is_uturn ? curveIntersectsBoundariesUTurn(curve, input)
                   : curveIntersectsBoundaries(curve, input)) ||
         curveRawIntersectsAnyBoundary(curve, input.boundaries, 0.15))
@@ -1445,16 +1360,13 @@ static constexpr double kOrdinaryTurnStrengthThreshold = 0.25;
 
 static bool ordinaryTurnRequired(ConnTurnType declared_turn,
                                  double geometric_strength) {
-    return isDeclaredOrdinaryTurn(declared_turn) ||
-           geometric_strength > kOrdinaryTurnStrengthThreshold;
+    return ordinaryShapeTurnStrength(declared_turn, geometric_strength) >
+        kOrdinaryTurnStrengthThreshold;
 }
 
 static double effectiveOrdinaryTurnStrength(ConnTurnType declared_turn,
                                             double geometric_strength) {
-    if (!isDeclaredOrdinaryTurn(declared_turn) ||
-        geometric_strength > kOrdinaryTurnStrengthThreshold)
-        return geometric_strength;
-    return kOrdinaryTurnStrengthThreshold + 1e-6;
+    return ordinaryShapeTurnStrength(declared_turn, geometric_strength);
 }
 
 // 校验非 U-turn 单段转向的弧长、曲率和曲率符号约束。
@@ -1482,10 +1394,9 @@ static bool isNonUTurnTurnShapeAcceptable(
         return true;
     // 普通左/右转不能为避障或排序被压成近直线。中长距离转向要求
     // 保留更明显的弧长余量，短小转向则放宽以避免过约束。
-    // 下限按端点转角折算（见 ordinaryTurnArcChordFloor）：常数是按 90° 写的，
-    // 浅转时超过同转角圆弧的理论比例，会把合规单拱判成"被压平"。
-    double min_arc = ordinaryTurnArcChordFloor(
-        curveEndpointTurnAngle(curve), chord_len);
+    // 下限同时考虑端点转角及方向交点两侧长度，避免把非对称单拱
+    // 错套等半径圆弧的比例，迫使本可单段的转向拆段。
+    double min_arc = ordinaryCurveArcChordFloor(curve, chord_len);
     // A short turn next to a Boundary chain can need a slightly longer smooth
     // arch to remain on the legal side of the edge. Long turns keep the
     // original 1.35 limit and all turns still pass curvature and sign checks.
@@ -1542,7 +1453,7 @@ static double maxLateralChordDeviationRatio(
     return max_dev / chord_len;
 }
 
-// 判断曲线是否满足宽松直行形态，包括弧弦比、横向偏移和最大曲率限制。
+// 直行的弧弦比、横偏与曲率门禁和公共审计一致，单段同样不得有端部尖钩。
 static bool isStraightLikeShapeAcceptable(
     const BezierCurve& curve, double chord_len) {
     if (chord_len < 1e-6 || curve.empty())
@@ -1550,17 +1461,8 @@ static bool isStraightLikeShapeAcceptable(
     double arc_chord = curve.arcLength() / chord_len;
     return arc_chord <= 1.08 &&
            maxLateralChordDeviationRatio(curve, chord_len) <= 0.08 &&
-           curve.maxCurvature(40) <= 3.0;
+           curve.maxCurvature(kOrdinaryStraightCurvatureSamples) <= kOrdinaryStraightMaxCurvature;
 }
-
-// 严格同簇闭包在单段域无解时允许的最小多段普通表达。它只用于长距离
-// 近直行连接的有限路点绕行；端点切向、内部 G1、弧长、曲率和单向形态仍
-// 必须满足，正常普通连接继续使用单段 cubic。
-//
-// 直行分支的曲率上限取 R>=4m（口径与 shape_constraint.cpp 的
-// kTwoSegmentStraightMaxCurvature 一致）：原值 3.0 允许 0.33m 半径，对
-// 需求 1.4① 等于没有约束，100000385-u 的直行 41 就是这样折出 R=1.37m 接点的。
-static constexpr double kTwoSegmentStraightMaxCurvature = 0.25;
 
 // 物理修复搜索里"折形"的打分权重（乘 curveChordBudgetOvershoot 的返回比例）。
 //
@@ -1575,6 +1477,7 @@ static constexpr double kTwoSegmentStraightMaxCurvature = 0.25;
 // 但远低于交叉数项（1000/条）：能不折就不折，物理上必须折才折。
 static constexpr double kChordBudgetOvershootPenalty = 50.0;
 
+// 严格同簇闭包在单段域耗尽后允许的两段路点表达，仍受完整形态和G1门禁。
 static bool isTwoSegmentOrdinaryWaypointShapeAcceptable(
     const BezierCurve& curve, const Vec2d& p0, const Vec2d& t0,
     const Vec2d& p1, const Vec2d& t1, double chord_len,
@@ -1611,7 +1514,7 @@ static bool isTwoSegmentOrdinaryWaypointShapeAcceptable(
             max_lateral, std::abs(cross2d(chord_dir, point - p0)));
     if (turn_strength <= 0.25)
         return ratio <= 1.12 && max_lateral / chord_len <= 0.12 &&
-               curve.maxCurvature(40) <= kTwoSegmentStraightMaxCurvature;
+               curve.maxCurvature(kOrdinaryStraightCurvatureSamples) <= kOrdinaryStraightMaxCurvature;
     return ratio >= ordinaryTurnArcChordFloor(
                         curveEndpointTurnAngle(curve), chord_len) &&
            ratio <= 1.45 && max_lateral / chord_len <= 0.45 &&
@@ -1625,19 +1528,36 @@ static bool isTwoSegmentOrdinaryWaypointShapeAcceptable(
 // 其它段数及粗略弧长/曲率通过的折形都必须在提交前拒绝。
 static bool isFinalOrdinaryShapeAcceptable(
     const BezierCurve& curve, const Vec2d& p0, const Vec2d& t0,
-    const Vec2d& p1, const Vec2d& t1) {
+    const Vec2d& p1, const Vec2d& t1,
+    ConnTurnType declared_turn = ConnTurnType::Unknown) {
     const Vec2d chord = p1 - p0;
     if (curve.empty() || chord.norm() < 1e-6)
         return false;
     const Vec2d T0 = t0.norm() > 1e-8 ? t0.normalized() : chord.normalized();
-    const double turn_strength = std::abs(cross2d(T0, chord.normalized()));
+    // 与最终审计统一显式转向分类，避免中心侧安全右转被直行横偏限制拒绝。
+    const double turn_strength = ordinaryShapeTurnStrength(
+        declared_turn, std::abs(cross2d(T0, chord.normalized())),
+        t1.norm() > 1e-8 ? (t1.normalized() - T0).norm() : 1.0);
     if (curve.numSegments() == 1) {
+        if (!ordinarySingleCubicControlsValid(
+                curve, p0, t0, p1, t1, 1e-5, true, declared_turn))
+            return false;
         return turn_strength <= kOrdinaryTurnStrengthThreshold
             ? isStraightLikeShapeAcceptable(curve, chord.norm())
             : isNonUTurnTurnShapeAcceptable(curve, chord.norm(), turn_strength);
     }
-    if (curve.numSegments() != 2)
-        return false;
+    if (curve.numSegments() == 3) {
+        Connectivity ordinary;
+        ordinary.turn_type = declared_turn;
+        CurveGenerationContext context;
+        context.connectivity = &ordinary;
+        context.entry = {p0, t0};
+        context.exit = {p1, t1};
+        context.profile.check_ordinary_min_segments = false;
+        return evaluateOrdinaryShape(curve, context, GenerationState()).state !=
+            ConstraintState::Violated;
+    }
+    if (curve.numSegments() != 2) return false;
     return isTwoSegmentOrdinaryWaypointShapeAcceptable(
         curve, p0, t0, p1, t1, chord.norm(), turn_strength);
 }
@@ -1650,6 +1570,19 @@ static bool isStrictStraightBaseShapeAcceptable(
         return false;
     return curve.arcLength() / chord_len < 1.02 &&
            curve.maxCurvature(40) < 0.10;
+}
+
+// Natural single-cubic recovery permits the small, one-sided bend needed to
+// pass a nearby road edge. Keep the final straight-like envelope (low lateral
+// deviation and arc/chord ratio) and the same 4 m minimum-radius limit used by
+// two-segment straight repairs; the stricter base threshold above is suitable
+// for an untouched initializer, but rejects valid asymmetric recovery handles.
+static bool isNaturalStraightRecoveryShapeAcceptable(
+    const BezierCurve& curve, double chord_len) {
+    return isStraightLikeShapeAcceptable(curve, chord_len) &&
+           curve.arcLength() / chord_len <= 1.08 &&
+           curve.maxCurvature(kOrdinaryStraightCurvatureSamples) <= kOrdinaryStraightMaxCurvature &&
+           !curveHasCurvatureSignFlip(curve);
 }
 
 // 判断非 U-turn 曲线是否存在需要形态恢复的风险，而不是简单判断是否不合格。
@@ -1737,18 +1670,25 @@ static void setConnectivityCurveGeometry(
 // 统一评估候选曲线的障碍物、边界、围栏和同簇交叉风险。
 // U-turn 使用专门边界规则；include_fence 控制围栏检查，结果仅描述风险不修改曲线。
 // allow_merge_funnel 只由三段式掉头兜底档传入 true，其余调用点保持严格判定。
+// reject_on_physical 用于只接收物理可行候选的搜索：硬违约即拒绝，避免
+// 继续计算不可提交候选的净距、面和兄弟配对。准入先筛边界/面，再筛障碍，
+// 仅在原硬阈值已被命中时提前返回；报告/修复决策仍默认完整评估。
 static CurveRisk assessCurveRisk(
     const BezierCurve& curve, const IntersectionInput& input, const SDFField& sdf,
     const std::vector<SampledSiblingCurve>& sampled_siblings, bool include_fence = true,
-    bool is_uturn = false, bool allow_merge_funnel = false) {
+    bool is_uturn = false, bool allow_merge_funnel = false,
+    bool reject_on_physical = false) {
     CurveRisk risk;
-    // SDF 只描述障碍物；无障碍物时跳过逐候选采样。该分支在 U-turn
-    // 家族候选池中会被调用数百次，跳过不会改变物理判定结果。
-    if (!input.obstacles.empty()) {
+    const auto obstacle_risk = [&]() {
+        if (input.obstacles.empty()) return false;
+        // 准入只需要负距离见证；完整报告仍计算全部采样的最小值。
+        if (reject_on_physical)
+            return curveIntersectsObstacles(curve, input.obstacles) ||
+                minSDFAlongCurveAdaptive(curve, sdf, true) < 0.0;
         const double ms = minSDFAlongCurveAdaptive(curve, sdf);
-        risk.obstacle = curveIntersectsObstacles(curve, input.obstacles) ||
-            (ms < 0.0);
-    }
+        return curveIntersectsObstacles(curve, input.obstacles) || ms < 0.0;
+    };
+    if (!reject_on_physical) risk.obstacle = obstacle_risk();
 
     // 对于U-turn，使用特殊的边界检查逻辑，优先考虑弧形边界穿越
     if (is_uturn) {
@@ -1764,24 +1704,31 @@ static CurveRisk assessCurveRisk(
             risk.boundary = false;
     }
 
+    if (reject_on_physical && risk.boundary) return risk;
     // 外部普通候选必须和最终 validate() 使用同一条 RoadEdge 清距门禁。
     // hasRoadEdgeEndpointDeparture() 只用于 BoundarySafety 的首端离开楔形
-    // 判定，不能把 mode=2 的非端点 1m 清距亏欠从候选审计中抹掉。
-    if (roadEdgeClearanceViolation(curve, input.boundaries, input.mode) > 0.0)
+    // 判定，不能把统一动态净距阈值的亏欠从候选审计中抹掉。
+    const double clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+    const double clearance_deficit = reject_on_physical && clearance > 0.0
+        ? roadEdgeClearanceDeficit(measureRoadEdgeClearanceAlongCurve(
+            curve, input.boundaries, clearance, kConnectionPointTolerance, true), clearance)
+        : roadEdgeClearanceViolation(curve, input.boundaries, input.mode);
+    if (clearance_deficit >
+        kRoadEdgeClearanceRoundingTol)
         risk.boundary = true;
+    if (reject_on_physical && risk.boundary) return risk;
     risk.fence = false;
     if (include_fence && !input.area.geometry.outer.empty() &&
         curveLeavesFence(curve, input.area.geometry)) {
-        // 粗糙路口面仍会进入最终 Fence 审计。只有外溢不超过固定连接点
-        // 直线弦的强制下限时才可豁免；不能因为 is_rough 而让生成阶段把
-        // 真实的内部外溢留到最终结果（intersection_ds/16）。
-        const int n = 128;
-        const double curve_overflow = curveFenceOverflow(
-            curve, input.area.geometry, n);
-        const double chord_overflow = fenceChordOverflow(
-            input.area.geometry, curve.startPt(), curve.endPt(), n);
-        risk.fence = !fenceOverflowForcedByFace(
-            curve_overflow, chord_overflow);
+        // 粗糙路口面仍会进入最终 Fence 审计；即使粗糙面存在几何缺口，
+        // 产品规则仍要求输出曲线不能离开该面；
+        // 任何实际外溢都保留为硬风险，交由候选修复或最终审计明确报告。
+        risk.fence = true;
+    }
+    if (reject_on_physical && risk.fence) return risk;
+    if (reject_on_physical) {
+        risk.obstacle = obstacle_risk();
+        if (risk.obstacle) return risk;
     }
     risk.sibling_crosses =
         sampledSiblingCrossCount(curve, sampled_siblings, true, kClusterEndpointTol,
@@ -1794,9 +1741,9 @@ static CurveRisk assessCurveRisk(
 // 成功时原地替换 curve，失败时保持输入不变并返回 false。
 //
 // 本函数是**捷径**而非修复搜索：它的语义是"一条朴素的单段三次曲线已经把物理问题
-// 解决了，那就直接采用、跳过后续昂贵搜索"。因此折形候选必须在此被排除——沿弦倒序
-// 的 Z/L 形控制多边形本身就不是"朴素的单段三次曲线"，而是审计会直接报
-// `ordinary single cubic control points leave endpoint direction axes` 的形态违约。
+// 解决了，那就直接采用、跳过后续昂贵搜索"。因此不合规候选必须在此被排除：两个
+// 内部控制点既要位于端点切向轴的有效区间（方向线有前向交点时不得越过交点），
+// 也要满足弦方向联合预算；否则最终审计会报告普通单段控制点违约。
 // 100000385-u 的直行 55 正是这样产生的：grid 里 alpha=0.80 使两个把手各占弦长 0.8
 // （弦 53.958、把手 43.167、弦向用量 83.923，超支 29.964 即弦长的 55.5%），它以
 // "同簇交叉数最少"胜出（录取是 sibling_crosses 的字典序，打分惩罚只在同交叉数内
@@ -1805,7 +1752,7 @@ static CurveRisk assessCurveRisk(
 // 排除折形并不等于"在物理路径上一律禁止折形"：本函数返回 false 只是放弃捷径，
 // 后续 tryObstacleBypassCandidate / 优化器 / tryBoundarySafeCandidate 依旧可以
 // 输出折形曲线——它们的表达力更强（两侧把手可不等长、可用两段），实测 55 由此
-// 得到单调且 Boundary 安全的非对称把手形态（h0 10.25 / h1 43.17，弦向富余
+// 得到轴向且 Boundary 安全的非对称把手形态（h0 10.25 / h1 43.17，弦向富余
 // 2.035m，maxk 0.0971）。真正"折形是唯一物理安全形态"的场景仍然保留：左转 21 在
 // tryBoundarySafeCandidate 的 4649 个候选中只有一个 full_safe 候选，且它是折形的
 // （两段分别超支弦长的 24.1% / 16.2%），那条路径按 curveChordBudgetOvershoot 打分
@@ -1813,7 +1760,8 @@ static CurveRisk assessCurveRisk(
 static bool tryPhysicalSafeSingleCubic(
     const Vec2d& p0, const Vec2d& t0, const Vec2d& p1, const Vec2d& t1,
     const IntersectionInput& input, const SDFField& sdf,
-    const std::vector<SampledSiblingCurve>& sampled_siblings, BezierCurve& curve) {
+    const std::vector<SampledSiblingCurve>& sampled_siblings, BezierCurve& curve,
+    bool require_topology_clear = true) {
     CurveRisk current = assessCurveRisk(curve, input, sdf, sampled_siblings);
     if (!current.physical())
         return false;
@@ -1823,7 +1771,6 @@ static bool tryPhysicalSafeSingleCubic(
     // 本辅助函数只由非 U-turn 的物理修复路径调用。不能再用首尾
     // 切向点积推断掉头，否则显式左右转在大角度几何形态下会被错误
     // 套用掉头专用的拓扑门禁。
-    const bool require_topology_clear = true;
     BezierCurve best;
     bool have_best = false;
     int best_cross = std::numeric_limits<int>::max();
@@ -1837,11 +1784,14 @@ static bool tryPhysicalSafeSingleCubic(
         candidate.segs.push_back(makeCubicG1(p0, T0, p1, T1, alpha));
         // 弦方向联合预算：先做这一步（O(1)，无采样），既排除折形捷径，
         // 也省下近直行几何上必然折形的大 alpha 候选的风险评估开销。
-        if (!cubicControlPolygonMonotone(candidate.segs.front()))
+        if (!ordinarySingleCubicControlsValid(
+                candidate, p0, T0, p1, T1, 1e-5, true))
             continue;
         if (curveSelfIntersectsBusiness(candidate, 1.0))
             continue;
-        CurveRisk risk = assessCurveRisk(candidate, input, sdf, sampled_siblings);
+        // 硬违约候选不会进入排序；可提前终止，其余候选仍完成同簇验算。
+        CurveRisk risk = assessCurveRisk(
+            candidate, input, sdf, sampled_siblings, true, false, false, true);
         if (risk.physical() || (require_topology_clear && risk.sibling_crosses > 0))
             continue;
         double shape_score = current.boundary
@@ -1859,8 +1809,8 @@ static bool tryPhysicalSafeSingleCubic(
 
     // 斜向直行贴近入口 RoadEdge 时，安全解通常是“沿入口切线长开口，
     // 尾端短收口”的非对称单段 cubic。对称 alpha 会同时把尾把手拉长，
-    // 重新切回边缘；这里在弦向预算内补充有限的长首/短尾组合，仍经过
-    // 单调控制多边形、物理边界和同簇门禁。
+    // 重新切回边缘；这里只补充有限的长首/短尾组合，仍受方向线交点、弦向预算、
+    // 物理边界和同簇门禁约束。
     if (current.boundary) {
         const double chord_len = (p1 - p0).norm();
         for (double start_frac : {0.40, 0.50, 0.60, 0.70, 0.80, 0.85, 1.00, 1.20, 1.40}) {
@@ -1874,11 +1824,12 @@ static bool tryPhysicalSafeSingleCubic(
                 seg.ctrl[2] = p1 - T1 * (end_frac * chord_len);
                 seg.ctrl[3] = p1;
                 candidate.segs.push_back(seg);
-                if (!cubicControlPolygonMonotone(seg) ||
+                if (!ordinarySingleCubicControlsValid(
+                        candidate, p0, T0, p1, T1, 1e-5, true) ||
                     curveSelfIntersectsBusiness(candidate, 1.0))
                     continue;
                 CurveRisk candidate_risk = assessCurveRisk(
-                    candidate, input, sdf, sampled_siblings);
+                    candidate, input, sdf, sampled_siblings, true, false, false, true);
                 if (candidate_risk.physical() ||
                     (require_topology_clear && candidate_risk.sibling_crosses > 0))
                     continue;
@@ -2069,7 +2020,7 @@ static bool tryNaturalSingleCubicIfSafe(
     // 单拱。补充有界的不对称把手组合，覆盖浅转向常见的短入口/中等出口
     // 区间，同时把候选数量限制在固定网格内，避免恢复阶段退化为全局搜索。
     const auto handle_bounds = ordinarySingleCubicHandleBounds(
-        p0, T0, p1, T1, false);
+        p0, T0, p1, T1, true);
     const std::vector<double> start_fractions = {
         0.12, 0.16, 0.20, 0.28, 0.38, 0.52, 0.72, 0.90};
     const std::vector<double> end_fractions = {
@@ -2103,7 +2054,7 @@ static bool tryNaturalSingleCubicIfSafe(
             continue;
         }
         if (!ordinarySingleCubicControlsValid(
-                candidate, p0, T0, p1, T1, 1e-5, false)) {
+                candidate, p0, T0, p1, T1, 1e-5, true)) {
             ++natural_reject_controls;
             continue;
         }
@@ -2118,7 +2069,7 @@ static bool tryNaturalSingleCubicIfSafe(
             continue;
         }
         CurveRisk risk = assessCurveRisk(
-            candidate, input, sdf, sampled_siblings, include_fence);
+            candidate, input, sdf, sampled_siblings, include_fence, false, false, true);
         if (risk.physical()) {
             ++natural_reject_physical;
             continue;
@@ -2201,15 +2152,19 @@ static bool tryNaturalStraightSingleCubicIfSafe(
     int dbg_obstacle = 0;
     int dbg_boundary = 0;
     int dbg_fence = 0;
+    const OrdinarySingleCubicHandleBounds handle_bounds =
+        ordinarySingleCubicHandleBounds(p0, T0, p1, T1, true);
     auto consider_single = [&](const BezierCurve& candidate) {
         ++dbg_total;
-        if (candidate.empty() ||
-            !isStrictStraightBaseShapeAcceptable(candidate, chord_len)) {
+        if (candidate.empty() || curveSelfIntersectsBusiness(candidate, 1.0) ||
+            !ordinarySingleCubicControlsValid(
+                candidate, p0, T0, p1, T1, 1e-5, true) ||
+            !isNaturalStraightRecoveryShapeAcceptable(candidate, chord_len)) {
             ++dbg_shape;
             return;
         }
         CurveRisk candidate_risk = assessCurveRisk(
-            candidate, input, sdf, sampled_siblings, include_fence);
+            candidate, input, sdf, sampled_siblings, include_fence, false, false, true);
         if (candidate_risk.physical()) {
             ++dbg_phys;
             dbg_obstacle += candidate_risk.obstacle ? 1 : 0;
@@ -2249,6 +2204,33 @@ static bool tryNaturalStraightSingleCubicIfSafe(
         candidate.segs.push_back(makeCubicG1(p0, T0, p1, T1, alpha));
         consider_single(candidate);
     }
+    // Road-edge avoidance may need a short entry handle followed by a longer
+    // exit handle. A symmetric alpha cannot represent that shape. Search a
+    // fixed 8x8 fraction grid so this recovery stays bounded and predictable.
+    const std::vector<double> start_fractions = {
+        0.08, 0.10, 0.14, 0.20, 0.32, 0.50, 0.75, 1.00};
+    const std::vector<double> end_fractions = {
+        0.12, 0.24, 0.32, 0.40, 0.50, 0.60, 0.75, 1.00};
+    for (double start_fraction : start_fractions) {
+        const double h0 = std::max(
+            handle_bounds.start_min,
+            std::min(handle_bounds.start_max,
+                     start_fraction * handle_bounds.start_max));
+        for (double end_fraction : end_fractions) {
+            const double h1 = std::max(
+                handle_bounds.end_min,
+                std::min(handle_bounds.end_max,
+                         end_fraction * handle_bounds.end_max));
+            BezierSegment segment;
+            segment.ctrl[0] = p0;
+            segment.ctrl[1] = p0 + handle_bounds.start_dir * h0;
+            segment.ctrl[2] = p1 - handle_bounds.end_dir * h1;
+            segment.ctrl[3] = p1;
+            BezierCurve candidate;
+            candidate.segs.push_back(segment);
+            consider_single(candidate);
+        }
+    }
     if (!have_best) {
         if (debug_straight_repair) {
             fprintf(stderr,
@@ -2273,12 +2255,14 @@ static bool tryNaturalStraightSingleCubicIfSafe(
 // 针对已确认的 Boundary 违规曲线执行有界候选搜索。
 // 搜索包含端点开口、保守折点和边界侧方候选；每个候选均经过形态、物理风险、
 // 同簇交叉和真实边界相交门禁，成功后写回 curve。
+// 声明转向必须贯穿候选生成与门禁，不能在边缘修复时退回仅凭入口弦角分类。
 static bool tryBoundarySafeCandidate(
     const Vec2d& p0, const Vec2d& t0, const Vec2d& p1, const Vec2d& t1,
     const IntersectionInput& input, const SDFField& sdf,
     const std::vector<SampledSiblingCurve>& sampled_siblings, bool include_fence,
     BezierCurve& curve, bool force_search = false,
-    bool allow_nonordinary_shape = false) {
+    bool allow_nonordinary_shape = false,
+    ConnTurnType declared_turn = ConnTurnType::Unknown) {
     CurveRisk current = assessCurveRisk(curve, input, sdf, sampled_siblings, include_fence);
     if (!current.physical() && !force_search)
         return false;
@@ -2297,12 +2281,15 @@ static bool tryBoundarySafeCandidate(
         return false;
     inward.normalize();
 
-    double turn_strength = std::abs(cross2d(T0, chord_dir));
+    double turn_strength = effectiveOrdinaryTurnStrength(
+        declared_turn, std::abs(cross2d(T0, chord_dir)));
     bool straight_like = turn_strength < 0.25;
     BezierCurve best = curve;
     int best_cross = std::numeric_limits<int>::max();
     double best_score = std::numeric_limits<double>::infinity();
     bool have_best = false;
+    bool best_is_single_cubic = false;
+    bool have_physical_safe_single_cubic = false;
     int current_cross =
         sampledSiblingCrossCount(curve, sampled_siblings, true, kClusterEndpointTol);
     int debug_considered = 0;
@@ -2333,10 +2320,9 @@ static bool tryBoundarySafeCandidate(
               segmentCorridorTouchesRoadEdge(p0, p1, one_boundary))))
             violated_boundaries.push_back(bnd);
     }
-    // 仅当当前曲线确有 Boundary 违规时才启动 Boundary 修复搜索。
-    // Obstacle、Fence 和纯形态风险各有专用修复路径；送入宽范围 Boundary 网格
-    // 只会增加数千个高成本候选，无法改善约束结果。
-    if (violated_boundaries.empty())
+    // 当前曲线只有 Fence 风险时也要进入有限候选搜索；否则粗糙面外溢没有任何
+    // 末端修复机会。没有 Boundary/Fence 物理风险时仍跳过宽范围网格搜索。
+    if (violated_boundaries.empty() && !current.fence)
         return false;
     auto boundaryViolationScore = [&](const BezierCurve& c,
                                       const std::vector<Boundary>& bnds) {
@@ -2379,7 +2365,7 @@ static bool tryBoundarySafeCandidate(
         if (candidate.empty() || curveSelfIntersectsBusiness(candidate, 1.0))
             return;
         if (!allow_nonordinary_shape && !isFinalOrdinaryShapeAcceptable(
-                candidate, p0, t0, p1, t1))
+                candidate, p0, t0, p1, t1, declared_turn))
             return;
         double arc_chord = candidate.arcLength() / chord_len;
         double straight_arc_limit = endpoint_opening_hook ? 1.12 : 1.06;
@@ -2397,18 +2383,27 @@ static bool tryBoundarySafeCandidate(
             ++debug_shape_reject;
             return;
         }
-        CurveRisk risk = assessCurveRisk(candidate, input, sdf, sampled_siblings, include_fence);
+        CurveRisk risk = assessCurveRisk(candidate, input, sdf, sampled_siblings,
+                                        include_fence, false, false,
+                                        !isgDebugBoundaryRepair());
         int allowed_cross = (endpoint_opening_hook && !straight_like)
             ? std::max(current_cross, 30)
             : current_cross;
         if (risk.physical()) {
-            if (endpoint_opening_hook && risk.boundary && !violated_boundaries.empty()) {
+            // 逐边诊断会重复完整风险评估，只在请求诊断时计算。
+            if (isgDebugBoundaryRepair() && endpoint_opening_hook &&
+                risk.boundary && !violated_boundaries.empty()) {
                 debug_endpoint_min_boundary_score = std::min(
                     debug_endpoint_min_boundary_score,
                     boundaryViolationScore(candidate, violated_boundaries));
             }
             return;
         }
+        const bool single_cubic = candidate.numSegments() == 1;
+        if (single_cubic)
+            have_physical_safe_single_cubic = true;
+        else if (have_physical_safe_single_cubic)
+            return;
         if (endpoint_opening_hook) {
             ++debug_endpoint_physical_safe;
             debug_endpoint_min_cross =
@@ -2419,9 +2414,8 @@ static bool tryBoundarySafeCandidate(
             debug_min_cross_reject = std::min(debug_min_cross_reject, risk.sibling_crosses);
             return;
         }
-        if (!violated_boundaries.empty() &&
-            boundaryViolationScore(candidate, violated_boundaries) > 1e-6)
-            return;
+        // 已通过同一完整物理门禁，boundaryViolationScore 必然返回零；
+        // 不再重复一次所有 Boundary、RoadEdge、Fence 和兄弟配对评估。
         ++debug_full_safe;
         double target_arc = straight_like ? 1.03 : 1.12;
         double shape_k = endpoint_opening_hook && straight_like
@@ -2433,13 +2427,21 @@ static bool tryBoundarySafeCandidate(
                      + kChordBudgetOvershootPenalty *
                            curveChordBudgetOvershoot(candidate)
                      + 0.05 * extra_bias;
-        if (!have_best ||
+        if ((single_cubic && !best_is_single_cubic) ||
+            (!single_cubic && best_is_single_cubic)) {
+            best = candidate;
+            best_cross = risk.sibling_crosses;
+            best_score = score;
+            have_best = true;
+            best_is_single_cubic = single_cubic;
+        } else if (!have_best ||
             risk.sibling_crosses < best_cross ||
             (risk.sibling_crosses == best_cross && score < best_score)) {
             best = candidate;
             best_cross = risk.sibling_crosses;
             best_score = score;
             have_best = true;
+            best_is_single_cubic = single_cubic;
         }
     };
 
@@ -2994,6 +2996,8 @@ static bool tryBoundarySafeCandidate(
         }
         return false;
     }
+    if (!best_is_single_cubic && have_physical_safe_single_cubic)
+        return false;
     if (isgDebugBoundaryRepair()) {
         fprintf(stderr,
                 "[BOUNDARY-REPAIR] accepted full p0=(%.2f,%.2f) p1=(%.2f,%.2f) considered=%d endpoint=%d shape_reject=%d cross_reject=%d full_safe=%d current_cross=%d best_cross=%d best_arc=%.3f best_maxk=%.3f violated=%zu ids=%s\n",
@@ -3354,7 +3358,7 @@ static bool naturalSingleSegmentCandidate(
     if (isGeometricUTurnByTurnType(conn.turn_type, T0, T1))
         return false;
 
-    double turn_strength = std::abs(cross2d(T0, chord.normalized()));
+    const double turn_strength = std::abs(cross2d(T0, chord.normalized()));
     std::vector<double> alphas = turn_strength < 0.25
         ? std::vector<double>{0.30, 0.34, 0.38, 0.42}
         : std::vector<double>{0.34, 0.38, 0.42, 0.46};
@@ -3377,7 +3381,7 @@ static bool naturalSingleSegmentCandidate(
         // 放在形态过滤之后，避免对必然被形态淘汰的候选做 SDF 采样。
         // 同簇交叉不在此判定（siblings 传空）：本函数问的正是"若不被这条固有形态
         // 挡住，它能否取到自然形态"，把同簇交叉算进来会自我循环。
-        if (assessCurveRisk(candidate, input, sdf, {}).physical())
+        if (assessCurveRisk(candidate, input, sdf, {}, true, false, false, true).physical())
             continue;
         double score = candidate.maxCurvature(20) + 0.02 * candidate.arcLength();
         if (score < best_score) {
@@ -3664,6 +3668,8 @@ static bool tryObstacleBypassCandidate(
     bool have_best = false;
     int best_cross = std::numeric_limits<int>::max();
     double best_score = std::numeric_limits<double>::max();
+    const bool debug_obstacle_bypass =
+        std::getenv("ISG_DEBUG_OBSTACLE_BYPASS") != nullptr;
     Vec2d mid = 0.5 * (p0 + p1);
     Vec2d center = input.area.geometry.outer.empty() ? Vec2d(0, 0) : Vec2d(0, 0);
     if (!input.area.geometry.outer.empty()) {
@@ -3677,6 +3683,117 @@ static bool tryObstacleBypassCandidate(
             center /= cnt;
     }
     double center_lat = (center - mid).dot(perp);
+
+    // 同一路径可能先后被多个安全岛阻塞；只绕其中一个会直接切入另一个。
+    // 分段补齐后续遇到的障碍，不强迫不同安全岛使用同一侧（入口岛和内岛
+    // 之间可能需要换侧）。每层至多 8 条路径、至多 3 层，避免全局搜索。
+    std::vector<Polygon2d> contour_obstacles;
+    for (const auto& obstacle : input.obstacles) {
+        if (!chordIntersectsObstacle(p0, p1, obstacle) &&
+            !curveIntersectsObstacles(curve, std::vector<Obstacle>{obstacle}))
+            continue;
+        const Polygon2d& geometry = obstacleHardGeometry(obstacle);
+        contour_obstacles.push_back(geometry);
+    }
+    if (contour_obstacles.empty())
+        return false;
+    // 障碍确实命中当前路线后，才检查有界把手域是否存在物理安全单段；
+    // 仅当该单段域为空时才允许下方生成多段轮廓绕行。
+    const OrdinarySingleCubicHandleBounds single_bounds =
+        ordinarySingleCubicHandleBounds(p0, T0, p1, T1, true);
+    const double turn_strength = std::abs(cross2d(T0, along));
+    for (double start_fraction : {0.20, 1.0 / 3.0, 0.50, 2.0 / 3.0,
+                                  0.80, 1.0}) {
+        for (double end_fraction : {0.20, 1.0 / 3.0, 0.50, 2.0 / 3.0,
+                                    0.80, 1.0}) {
+            BezierSegment segment;
+            segment.ctrl[0] = p0;
+            segment.ctrl[1] = p0 + single_bounds.start_dir * std::max(
+                single_bounds.start_min,
+                std::min(single_bounds.start_max,
+                         start_fraction * single_bounds.start_max));
+            segment.ctrl[2] = p1 - single_bounds.end_dir * std::max(
+                single_bounds.end_min,
+                std::min(single_bounds.end_max,
+                         end_fraction * single_bounds.end_max));
+            segment.ctrl[3] = p1;
+            BezierCurve single;
+            single.segs.push_back(segment);
+            const bool shape_ok = turn_strength < 0.25
+                ? isStraightLikeShapeAcceptable(single, len)
+                : isNonUTurnTurnShapeAcceptable(single, len, turn_strength);
+            if (shape_ok && ordinarySingleCubicControlsValid(
+                    single, p0, T0, p1, T1, 1e-5, true) &&
+                !curveSelfIntersectsBusiness(single, 1.0) &&
+                !assessCurveRisk(single, input, sdf, {}, true).physical())
+                return false;
+        }
+    }
+    for (const auto& poly : contour_obstacles) {
+        // 先沿完整外偏移轮廓绕行。旧肩点只有顶点横移的 55%，在宽岛上
+        // 即使增加顶点净距仍会切入边缘；轮廓候选保留同簇零交叉硬门禁。
+        const AvoidanceCandidateGenerator generator;
+        for (double clearance : {1.2, 1.8, 2.6, 3.6, 5.0, 7.0}) {
+            auto paths = generator.buildObstacleBypassPaths(p0, p1, poly, clearance);
+            for (int depth = 0; depth < 3; ++depth) {
+                std::vector<std::vector<Vec2d>> refined;
+                bool expanded = false;
+                for (const auto& path : paths) {
+                    bool blocked = false;
+                    for (std::size_t segment = 0; segment + 1 < path.size() && !blocked; ++segment) {
+                        for (const auto& obstacle : input.obstacles) {
+                            if (!chordIntersectsObstacle(path[segment], path[segment + 1], obstacle))
+                                continue;
+                            blocked = true;
+                            expanded = true;
+                            const auto detours = generator.buildObstacleBypassPaths(
+                                path[segment], path[segment + 1],
+                                obstacleHardGeometry(obstacle), clearance);
+                            for (const auto& detour : detours) {
+                                if (refined.size() >= 8) break;
+                                std::vector<Vec2d> joined(path.begin(), path.begin() + segment);
+                                joined.insert(joined.end(), detour.begin(), detour.end());
+                                joined.insert(joined.end(), path.begin() + segment + 2, path.end());
+                                refined.push_back(std::move(joined));
+                            }
+                            break;
+                        }
+                    }
+                    if (!blocked && refined.size() < 8)
+                        refined.push_back(path);
+                }
+                paths = std::move(refined);
+                if (!expanded) break;
+            }
+            for (const auto& path : paths) {
+                for (double alpha : {0.18, 0.28, 0.38}) {
+                    BezierCurve candidate = generator.buildWaypointCurve(path, t0, t1, alpha);
+                    if (candidate.empty() || curveSelfIntersectsBusiness(candidate, 1.0))
+                        continue;
+                    const CurveRisk risk = assessCurveRisk(candidate, input, sdf, sampled_siblings);
+                    if (debug_obstacle_bypass)
+                        fprintf(stderr, "[CONTOUR-BYPASS] p0=(%.3f,%.3f) p1=(%.3f,%.3f) clearance=%.2f alpha=%.2f physical=%d/%d/%d sibling=%d\n",
+                                p0.x(), p0.y(), p1.x(), p1.y(), clearance, alpha,
+                                risk.obstacle, risk.boundary, risk.fence, risk.sibling_crosses);
+                    if (risk.physical() || risk.sibling_crosses > 0)
+                        continue;
+                    // 多边形两侧均可行时优先较短路径；相同长度时偏好较短把手。
+                    const double score = candidate.arcLength() + 0.01 * alpha;
+                    if (!have_best || score < best_score) {
+                        best = std::move(candidate);
+                        have_best = true;
+                        best_cross = 0;
+                        best_score = score;
+                    }
+                }
+            }
+        }
+        if (have_best) {
+            curve = best;
+            return true;
+        }
+
+    }
 
     for (const auto& obs : input.obstacles) {
         const Polygon2d& poly = obstacleHardGeometry(obs);
@@ -3722,22 +3839,33 @@ static bool tryObstacleBypassCandidate(
                 else
                     pts = {p0, apex, p1};
 
-                BezierCurve candidate = AvoidanceCandidateGenerator().buildWaypointCurve(
-                    pts, t0, t1);
-                if (candidate.empty() || curveSelfIntersectsBusiness(candidate, 1.0))
-                    continue;
-                CurveRisk risk = assessCurveRisk(candidate, input, sdf, sampled_siblings);
-                if (risk.physical() || (require_topology_clear && risk.sibling_crosses > 0))
-                    continue;
-                double shape_score = clearance + 0.02 * candidate.arcLength() +
-                    (side * center_lat >= 0.0 ? 0.0 : 0.4);
-                if (!have_best ||
-                    risk.sibling_crosses < best_cross ||
-                    (risk.sibling_crosses == best_cross && shape_score < best_score)) {
-                    best = candidate;
-                    have_best = true;
-                    best_cross = risk.sibling_crosses;
-                    best_score = shape_score;
+                // 同一组路点分别尝试短、中、长把手。固定 0.34 把手会在
+                // 43100186/43102951/43102952 这类内凹边缘链上过冲出输入路口面，
+                // 短把手仍保持 G1，但把避让折点留在中心侧走廊内。
+                for (double alpha : {0.08, 0.12, 0.18, 0.24, 0.30, 0.34}) {
+                    BezierCurve candidate = AvoidanceCandidateGenerator().buildWaypointCurve(
+                        pts, t0, t1, alpha);
+                    if (candidate.empty() || curveSelfIntersectsBusiness(candidate, 1.0))
+                        continue;
+                    CurveRisk risk = assessCurveRisk(candidate, input, sdf, sampled_siblings);
+                    if (debug_obstacle_bypass) {
+                        fprintf(stderr,
+                                "[OBSTACLE-BYPASS] side=%d clearance=%.2f obs=%s physical=%d/%d/%d sibling=%d\n",
+                                side, clearance, obs.id.c_str(), risk.obstacle,
+                                risk.boundary, risk.fence, risk.sibling_crosses);
+                    }
+                    if (risk.physical() || (require_topology_clear && risk.sibling_crosses > 0))
+                        continue;
+                    double shape_score = clearance + 0.02 * candidate.arcLength() +
+                        (side * center_lat >= 0.0 ? 0.0 : 0.4) + 0.01 * alpha;
+                    if (!have_best ||
+                        risk.sibling_crosses < best_cross ||
+                        (risk.sibling_crosses == best_cross && shape_score < best_score)) {
+                        best = candidate;
+                        have_best = true;
+                        best_cross = risk.sibling_crosses;
+                        best_score = shape_score;
+                    }
                 }
             }
         }
@@ -3969,7 +4097,7 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
     cc.entry_lane_id = conn.entry_lane_id;
     cc.exit_lane_id = conn.exit_lane_id;
     cc.turn_type = context.turn;
-    cc.lane_type = conn.lane_type;
+    cc.motor_lane = conn.motor_lane;
     cc.fixed_shape = conn.fixed_shape;
 
     const std::pair<Vec2d, Vec2d>& _entry = context.entry;
@@ -3980,7 +4108,17 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
     Vec2d t1 = _exit.second;
     const bool is_uturn_geom = context.uturn_family.geometric_uturn;
 
+    // 按需输出单连接阶段耗时，定位初始化、有限候选和优化器之间的真实开销；
+    // 独立于历史控制点转储开关，不改变候选或生成顺序。
+    auto stage_started = std::chrono::steady_clock::now();
+    const bool profile_curve_stages = std::getenv("ISG_PROFILE_CURVE_STAGES") != nullptr;
     auto debugStageCurve = [&](const char* stage, const BezierCurve& curve) {
+        if (profile_curve_stages) {
+            const auto now = std::chrono::steady_clock::now();
+            fprintf(stderr, "[CURVE-TIME] %s %s %.3f ms\n", conn.id.c_str(), stage,
+                    std::chrono::duration<double, std::milli>(now - stage_started).count());
+            stage_started = now;
+        }
         if (!isgDebugPairRepair() ||
             (conn.id != "25" && conn.id != "27" && conn.id != "39" &&
              conn.id != "33" && conn.id != "51"))
@@ -4000,7 +4138,8 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
     double lw = 3.5;
     if (auto* l = input.findLane(conn.entry_lane_id))
         lw = l->width;
-    bool enforce_fence = !(input.obstacles.empty() && input.boundaries.empty());
+    // 输入路口面始终是可行域，不能因面标记为 rough 或场景缺少其它障碍而关闭。
+    bool enforce_fence = !input.area.geometry.outer.empty();
     // Boundary 密集场景统一限制重复候选搜索。mode=2 的 RoadEdge 相交和
     // 1m 净距仍由每个候选的 assessCurveRisk/Boundary 门禁完整校验。
     bool complex_boundary_fast_path =
@@ -4286,7 +4425,9 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
                 if (chord_len > 1e-8 &&
                     !isNonUTurnTurnShapeAcceptable(candidate, chord_len, turn_strength))
                     continue;
-                if (assessCurveRisk(candidate, input, sdf, ensure_sampled_siblings(), enforce_fence).physical())
+                // 此处只读取物理风险；通过后下方统一计数同簇交叉，避免重复验算。
+                if (assessCurveRisk(candidate, input, sdf, {}, enforce_fence,
+                                    false, false, true).physical())
                     continue;
                 int cross_count = sampledSiblingCrossCount(
                     candidate, ensure_sampled_siblings(), true, kClusterEndpointTol);
@@ -4343,7 +4484,9 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
                     conn.turn_type, short_turn_strength);
                 if (!isNonUTurnTurnShapeAcceptable(c_short, chord_len, short_turn_strength))
                     continue;
-                if (assessCurveRisk(c_short, input, sdf, ensure_sampled_siblings(), enforce_fence).physical())
+                // 此处只读取物理风险；通过后下方统一计数同簇交叉，避免重复验算。
+                if (assessCurveRisk(c_short, input, sdf, {}, enforce_fence,
+                                    false, false, true).physical())
                     continue;
                 int cross_count = sampledSiblingCrossCount(
                     c_short, ensure_sampled_siblings(), true, kClusterEndpointTol);
@@ -4466,7 +4609,7 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
     if (out_physical_risk)
         *out_physical_risk = false;
     PreCheckResult pre;
-    if (needs_optimization && sdf_coarse.valid() && !input.area.is_rough) {
+    if (needs_optimization && sdf_coarse.valid() && !input.area.geometry.outer.empty()) {
         pre = preCheck(sdf_coarse, input.area.geometry, p0, p1, lw, input.boundaries);
         if (pre.type == ViolationInfo::InfeasibilityType::TopologicalBlock)
             return makeFallbackCurve(pre, conn, p0, p1);
@@ -4548,15 +4691,37 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
     }
 
     BezierCurve safe_single = initial;
+    bool safe_seed_needs_joint_topology = false;
     if (!is_uturn_geom &&
-        tryPhysicalSafeSingleCubic(p0, t0, p1, t1, input, sdf, sampled_for_gate, safe_single)) {
-        debugStageCurve("physical-safe-return", safe_single);
-        setConnectivityCurveGeometry(cc, safe_single);
+        tryPhysicalSafeSingleCubic(p0, t0, p1, t1, input, sdf,
+                                   sampled_for_gate, safe_single, false)) {
+        // 物理安全但仍与同簇曲线相交的单段是更好的联合搜索起点，
+        // 不能直接返回并把交叉留给最终审计；无交叉时才可走快速返回。
+        const int safe_single_cross = sampledSiblingCrossCount(
+            safe_single, sampled_for_gate, true, kClusterEndpointTol);
+        if (safe_single_cross == 0) {
+            debugStageCurve("physical-safe-return", safe_single);
+            setConnectivityCurveGeometry(cc, safe_single);
+            validate(cc, input, sdf);
+            return cc;
+        }
+        initial = safe_single;
+        safe_seed_needs_joint_topology = true;
+        risk = assessCurveRisk(initial, input, sdf, sampled_for_gate,
+                               enforce_fence);
+    }
+
+    if (safe_seed_needs_joint_topology) {
+        // 该曲线已经通过完整物理门禁，当前唯一问题是同簇交叉。
+        // 直接把它交给共享端点族的原子收口，避免优化器在物理安全
+        // 通道外重新拉出穿边/越面曲线；族阶段仍会执行严格非交审计。
+        setConnectivityCurveGeometry(cc, initial);
         validate(cc, input, sdf);
         return cc;
     }
 
     BezierCurve bypass_candidate = initial;
+    debugStageCurve("single-search-done", initial);
     if (!is_uturn_geom && tryObstacleBypassCandidate(
             p0, t0, p1, t1, input, sdf, sampled_for_gate, bypass_candidate)) {
         setConnectivityCurveGeometry(cc, bypass_candidate);
@@ -4565,6 +4730,7 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
     }
 
     // ── 优化 ────────────────────────────────────────────────────────────────
+    debugStageCurve("bypass-search-done", initial);
     // 普通单段曲线在无物理避让时只允许两个内部控制点沿端点方向轴移动；
     // U型调头和已进入物理避让路径的曲线保留例外自由度。
     CurveOptimizationOptions optimization_options;
@@ -4623,10 +4789,10 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
             repaired = current;
             if (!tryBoundarySafeCandidate(
                     p0, t0, p1, t1, input, sdf, sampled_for_gate,
-                    enforce_fence, repaired, false, is_uturn_geom))
+                    enforce_fence, repaired, false, is_uturn_geom, conn.turn_type))
                 return false;
             if (!is_uturn_geom && !isFinalOrdinaryShapeAcceptable(
-                    repaired, p0, t0, p1, t1))
+                    repaired, p0, t0, p1, t1, conn.turn_type))
                 return false;
             return rawFixedSiblingCrossCount(
                        repaired, siblings, kClusterEndpointTol) <=
@@ -4799,7 +4965,8 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
         double chord_len2 = chord.norm();
         if (chord_len2 > 1e-8) {
             Vec2d T0 = t0.norm() > 1e-8 ? t0.normalized() : chord.normalized();
-            double turn_strength = std::abs(cross2d(T0, chord.normalized()));
+            double turn_strength = effectiveOrdinaryTurnStrength(
+                conn.turn_type, std::abs(cross2d(T0, chord.normalized())));
             bool straight_like = turn_strength < 0.25;
             double arc_chord = final_c.arcLength() / chord_len2;
             bool shape_bad = straight_like
@@ -4809,7 +4976,7 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
                 BezierCurve repaired = initial;
                 if (tryBoundarySafeCandidate(
                         p0, t0, p1, t1, input, sdf, sampled_for_gate,
-                        enforce_fence, repaired, true)) {
+                        enforce_fence, repaired, true, false, conn.turn_type)) {
                     CurveRisk repaired_risk = assessCurveRisk(
                         repaired, input, sdf, sampled_for_gate, enforce_fence);
                     double repaired_arc_chord = repaired.arcLength() / chord_len2;
@@ -4830,7 +4997,7 @@ ConnectivityCurve SingleCurveGenerationPipeline::run(
         BezierCurve repaired = final_c;
         if (tryBoundarySafeCandidate(
                 p0, t0, p1, t1, input, sdf, sampled_for_gate, enforce_fence,
-                repaired)) {
+                repaired, false, false, conn.turn_type)) {
             int current_fixed_raw_cross =
                 rawFixedSiblingCrossCount(final_c, siblings, kClusterEndpointTol);
             int repaired_fixed_raw_cross =
@@ -4899,6 +5066,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
     // 初始化曲线首尾方向
     IntersectionInput input = raw_input;
     ConnectivityDirectionNormalizer(input, direction_cfg_);
+    // 进出车道横断面与其它Boundary共用真实接触门禁，避免从路口内部穿入无关路臂。
+    appendLaneMouthBoundaries(input);
 
     bool pure_geometry = input.mode != 2 && input.obstacles.empty() && input.boundaries.empty();
     // mode=2 也可复用密集 Boundary 快速路径；该路径只缩减候选枚举，不放宽 RoadEdge 的相交与净距硬约束。
@@ -4955,17 +5124,18 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
     std::unordered_set<ConnId> preserved_fixed_ids;
     std::unordered_set<ConnId> roadedge_boundary_repair_ids;
     for (const auto& conn : input.connectivities) {
+        // 只有显式 fixed_shape=1 才检查保留；仅有geometry的非固定输入按规则重新生成。
         // 最新掉头形态约束优先于输入 fixed_shape: 几何掉头必须统一
         // 重新生成为“首端直行段 + 单段掉头弧 + 尾端直行段”。
         if (!hasFixedGeometry(conn) || isGeometricUTurnConn(conn, input) ||
-            fixedGeometryHitsObstacle(conn, input))
+            fixedGeometryHasPhysicalRisk(conn, input))
             continue;
         auto cc = makeFixedGeometryCurve(conn, input, sdf);
         if (cc.curve) {
             done[conn.id] = *cc.curve;
             preserved_fixed_ids.insert(conn.id);
         }
-        cc.logic_type = MotorLogicType::MotorLogic;
+        cc.motor_logic = MotorLogicType::MotorLogic;
         results.push_back(std::move(cc));
     }
 
@@ -4988,12 +5158,71 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             results.end());
     }
 
+    // 逐条优化之前统一同入口/同出口组的普通直行、左右转族参照。
+    // 无避让整族保留自然单段；有阻塞时先联动单段，失败才补少段，种子仍可移动。
+    const auto fan_boundary_segments=buildBoundarySafetySegments(input.boundaries,
+        boundarySafetyCenter(input),nullptr,&input.area.geometry,&input.lanes);
+    std::map<ConnId,std::vector<BezierCurve>> ordered_fan_pools;
+    std::set<ConnId> ordered_fan_single_coverage;
+    // 端点/家族上下文不随把手候选变化，同一成员只构建一次。
+    std::map<ConnId,CurveGenerationContext> ordered_fan_contexts;
+    std::set<ConnId> shared_straight_contract_ids;
+    for(const auto& c:input.connectivities)
+        if(usesStraightEntryFamilyContract(input,c))shared_straight_contract_ids.insert(c.id);
+    const auto ordered_fan_seeds = initializeOrderedFans(input,
+        [&](const Connectivity& conn, const BezierCurve& curve) {
+            if(curve.empty()) return false;
+            auto found=ordered_fan_contexts.find(conn.id);
+            if(found==ordered_fan_contexts.end()) found=ordered_fan_contexts.emplace(conn.id,
+                CurveGenerationContextBuilder().build(scene,conn,
+                    direction_cfg_.uturn_alignment_scope,&cluster_solver_)).first;
+            auto context=found->second;
+            context.profile.samples=128;context.profile.check_g1=true;
+            context.profile.check_ordinary_shape=true;
+            context.profile.check_ordinary_min_segments=false;context.profile.check_cluster=false;
+            // 先用相同公共形态判据拒绝必然不合法的把手，再扫描昂贵的物理场景。
+            // 安全项仍完整检查物理、自交与G1，不因筛选顺序改变准入集合。
+            if(evaluateOrdinaryShape(curve,context,GenerationState()).state==ConstraintState::Violated)return false;
+            const auto safety=curveBoundarySafety(curve,fan_boundary_segments,128,0.15,0.10,0.05,0.18);
+            if(safety.intersects || safety.outside_road_edge ||
+                curveLeavesFence(curve,input.area.geometry) ||
+                roadEdgeClearanceDeficit(measureRoadEdgeClearanceAlongCurve(curve,input.boundaries,
+                    roadEdgeAvoidanceClearanceForMode(input.mode),kConnectionPointTolerance,true),
+                    roadEdgeAvoidanceClearanceForMode(input.mode))>kRoadEdgeClearanceRoundingTol ||
+                curveIntersectsObstacles(curve,input.obstacles) ||
+                minSDFAlongCurveAdaptive(curve,sdf,true)<0.0) return false;
+            // 上面完成初值物理筛选，这里只补形态和G1；初值不充当精确物理缓存，
+            // 最终候选与提交仍按公共审计精度独立复核。
+            context.profile.check_boundary=false;context.profile.check_obstacle=false;
+            context.profile.enforce_fence=false;
+            // 上面的同一上下文已经完整验证普通形态，此处只补公共自交/G1等项。
+            context.profile.check_ordinary_shape=false;
+            return !ConstraintEvaluator().evaluate(curve,context,GenerationState()).hasHardViolation();
+        },[&](const Connectivity* conn) {
+            return conn->fixed_shape || preserved_fixed_ids.count(conn->id) ||
+                isGeometricUTurnConn(*conn,input);
+        },&ordered_fan_pools,&ordered_fan_single_coverage);
+    for (const auto& seed:ordered_fan_seeds) {
+        done[seed.first]=seed.second;
+        if(isgProfile()) fprintf(stderr,"[ORDERED-FAN] %s segs=%d h0=%.6f\n",seed.first.c_str(),seed.second.numSegments(),(seed.second.segs.front().ctrl[1]-seed.second.startPt()).norm());
+    }
+    if(isgProfile()) fprintf(stderr,"[ORDERED-FAN] seeds=%zu\n",ordered_fan_seeds.size());
+
     for (const auto& group : plan.batches) {
         for (auto& cid : group.conn_ids) {
             if (preserved_fixed_ids.count(cid))
                 continue;
             const Connectivity* conn = scene.view.connectivity(cid);
             if (!conn) continue;
+
+            const auto fan_seed=ordered_fan_seeds.find(cid);
+            if(fan_seed!=ordered_fan_seeds.end()) {
+                ConnectivityCurve cc;cc.id=cid;cc.entry_lane_id=conn->entry_lane_id;
+                cc.exit_lane_id=conn->exit_lane_id;cc.turn_type=conn->turn_type;
+                cc.motor_lane=conn->motor_lane;cc.motor_logic=MotorLogicType::MotorLogic;
+                setConnectivityCurveGeometry(cc,fan_seed->second);validate(cc,input,sdf);
+                results.push_back(std::move(cc));continue;
+            }
 
             auto sibs = buildSiblings(
                 cid, done, cluster_solver_, input.connectivities, pure_geometry, &preserved_fixed_ids);
@@ -5005,7 +5234,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     scene, *conn, direction_cfg_.uturn_alignment_scope,
                     &cluster_solver_, &familySnapshot(conn->id));
             // 右转非机动车道：追加 0.9m RoadEdge 净距约束（需求2）
-            if (conn->lane_type == MotorLaneType::NonMotorLane &&
+            if (conn->motor_lane == MotorLaneType::NonMotorLane &&
                 conn->turn_type == ConnTurnType::TurnRight) {
                 generation_context.profile.road_edge_clearance =
                     std::max(generation_context.profile.road_edge_clearance, 0.9);
@@ -6203,10 +6432,29 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     add(c);
                 }
             }
-            if (allow_waypoint && half_step_offset) {
+            const bool has_physical_safe_single = allow_waypoint &&
+                std::any_of(candidates.begin(), candidates.end(),
+                    [&](const BezierCurve& candidate) {
+                        if (candidate.numSegments() != 1 ||
+                            !ordinarySingleCubicControlsValid(
+                                candidate, entry.first, T0, exit_.first, T1,
+                                1e-5, true) ||
+                            curveSelfIntersectsBusiness(candidate, 1.0))
+                            return false;
+                        const double turn_strength = std::abs(cross2d(
+                            T0, chord.normalized()));
+                        const bool shape_ok = turn_strength < 0.25
+                            ? isStraightLikeShapeAcceptable(candidate, chord_len)
+                            : isNonUTurnTurnShapeAcceptable(
+                                  candidate, chord_len, turn_strength);
+                        return shape_ok && !assessCurveRisk(
+                            candidate, input, sdf, {}, true).physical();
+                    });
+            if (allow_waypoint && half_step_offset &&
+                !has_physical_safe_single) {
                 // 非共享转向冲突可能不存在可行的单段形态，但一条受限的
-                // 两段 G1 拱线可以从另一条曲线外侧绕过。该回退只在真实
-                // 非共享转向配对中启用，避免把普通共享扇出普遍拆段。
+                // 两段 G1 拱线可以避开物理阻塞。先确认把手域内没有物理
+                // 安全单段，避免仅因同簇配对冲突就增加段数。
                 Vec2d chord_dir = chord.normalized();
                 Vec2d chord_perp{-chord_dir.y(), chord_dir.x()};
                 Vec2d base_mid_tan = T0 + T1;
@@ -6691,7 +6939,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         if (candidate.numSegments() == 1 &&
                             !ordinarySingleCubicControlsValid(
                                 candidate, entry.first, T0, exit_.first, T1,
-                                1e-5, false)) {
+                                1e-5, true)) {
                             ++dbg_shape;
                             continue;
                         }
@@ -6948,7 +7196,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 curveSelfIntersectsBusiness(candidate, 1.0) ||
                                 !ordinarySingleCubicControlsValid(
                                     candidate, entry.first, T0, exit_.first,
-                                    T1, 1e-5, false))
+                                    T1, 1e-5, true))
                                 continue;
                             const bool shape_ok = straight_like
                                 ? isStraightLikeShapeAcceptable(
@@ -7279,7 +7527,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     continue;
                 if (!ordinarySingleCubicControlsValid(
                         candidate, entry.first, T0, exit_.first, T1, 1e-5,
-                        false))
+                        true))
                     continue;
                 bool shape_ok = straight_like
                     ? isStrictStraightBaseShapeAcceptable(candidate, chord_len)
@@ -7448,7 +7696,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 BezierCurve repaired = *cc.curve;
                 if (!tryBoundarySafeCandidate(
                         entry.first, entry.second, exit_.first, exit_.second,
-                        input, sdf, sampled, true, repaired, true))
+                        input, sdf, sampled, true, repaired, true, false, conn->turn_type))
                     continue;
                 if (!compactCandidateOk(repaired))
                     continue;
@@ -8036,6 +8284,19 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 auto ri = result_idx.find(cid);
                 if (ri == result_idx.end())
                     continue;
+                // 初值整族已完成形态和物理筛选；若几何仍精确等于该种子且未被
+                // 标为物理不可行，不为纯族外冲突再逐条重生成。整族仍进入最终
+                // 联合域，最终公共审计不变。本轮处理名额保持原上限，避免转而
+                // 扩大其它成员的重复搜索，后续统一解决这些跨端点阻塞。
+                const auto seed=ordered_fan_seeds.find(cid);
+                if(seed!=ordered_fan_seeds.end() && results[ri->second].curve &&
+                    results[ri->second].status!=CurveStatus::Infeasible &&
+                    seed->second.segs.size()==results[ri->second].curve->segs.size()) {
+                    bool same=true;
+                    for(std::size_t s=0;s<seed->second.segs.size();++s)for(int k=0;k<4;++k)
+                        if((seed->second.segs[s].ctrl[k]-results[ri->second].curve->segs[s].ctrl[k]).squaredNorm()!=0)same=false;
+                    if(same){++repaired_count;continue;}
+                }
                 // 障碍物场景中纯几何拓扑搜索会枚举大量候选；这里直接
                 // 用最新兄弟曲线重生成，保留障碍/边界/形态联合约束。
                 auto sibs = buildSiblings(cid, all_done, cluster_solver_, input.connectivities, false, &preserved_fixed_ids);
@@ -8046,7 +8307,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         scene, *conn, direction_cfg_.uturn_alignment_scope,
                         &cluster_solver_, &familySnapshot(conn->id));
                 // 右转非机动车道：追加 0.9m RoadEdge 净距约束（需求2）
-                if (conn->lane_type == MotorLaneType::NonMotorLane &&
+                if (conn->motor_lane == MotorLaneType::NonMotorLane &&
                     conn->turn_type == ConnTurnType::TurnRight) {
                     generation_context.profile.road_edge_clearance =
                         std::max(generation_context.profile.road_edge_clearance, 0.9);
@@ -8407,6 +8668,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         CurveRisk risk = assessCurveRisk(*cc.curve, input, sdf, {}, true);
         bool roadedge_candidate =
             risk.boundary ||
+            risk.fence ||
             curveRawIntersectsRoadEdge(*cc.curve, input.boundaries) ||
             (!natural_curve.empty() &&
              (curveRawIntersectsRoadEdge(natural_curve, input.boundaries) ||
@@ -8416,7 +8678,10 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             roadedge_boundary_repair_ids.insert(cc.id);
     }
 
-    if (input.obstacles.empty() && !roadedge_boundary_repair_ids.empty()) {
+    // RoadEdge 修复候选会同时复核障碍物、Boundary、路口面和同簇约束，
+    // 因此有障碍物时也必须执行；旧的 obstacles.empty() 门槛会让检测到的
+    // 18/19/99 类边缘穿越直接漏过最终修复阶段。
+    if (!roadedge_boundary_repair_ids.empty()) {
         auto final_boundary_t0 = std::chrono::steady_clock::now();
         result_idx = resultIndexById(results);
         all_done = curveMapFromResults(results);
@@ -8435,6 +8700,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 auto& cc = results[ri->second];
                 if (!cc.curve)
                     continue;
+                // 本阶段只修复当前真实物理违规；自然候选穿边不能作为改写安全现状的理由。
+                // 同簇问题由完整联合选择处理，避免安全族被逐条边缘修复再次打散。
+                if (!assessCurveRisk(*cc.curve,input,sdf,{},true,false,false,true).physical()) continue;
                 auto entry = scene.view.entryFrame(conn->entry_lane_id);
                 auto exit_ = scene.view.exitFrame(conn->exit_lane_id);
                 Vec2d natural_chord = exit_.first - entry.first;
@@ -8451,16 +8719,19 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     cid, all_done, cluster_solver_, input.connectivities,
                     true, &preserved_fixed_ids);
                 const auto sampled = sampleSiblingsForIntersections(sibs);
-                BezierCurve repaired = natural_curve;
+                // 从当前输出曲线开始收集实际命中的 Boundary/Fence；若改用自然
+                // 弦线，真实违规边可能落在其包围盒之外，导致修复器漏掉 18/19
+                // 这类末端边缘穿越。
+                BezierCurve repaired = *cc.curve;
                 if (!tryBoundarySafeCandidate(
                         entry.first, entry.second, exit_.first, exit_.second,
-                        input, sdf, sampled, true, repaired, true))
+                        input, sdf, sampled, true, repaired, true, false, conn->turn_type))
                     continue;
                 double turn_strength = std::abs(
                     cross2d(natural_t0, natural_chord.normalized()));
                 bool repaired_shape_ok = isFinalOrdinaryShapeAcceptable(
                     repaired, entry.first, entry.second,
-                    exit_.first, exit_.second);
+                    exit_.first, exit_.second, conn->turn_type);
                 CurveRisk repaired_risk = assessCurveRisk(
                     repaired, input, sdf, sampled, true);
                 if (repaired_risk.physical())
@@ -8567,13 +8838,13 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 BezierCurve repaired = *results[ri->second].curve;
                 if (!tryBoundarySafeCandidate(
                         entry.first, entry.second, exit_.first, exit_.second,
-                        input, sdf, sampled, true, repaired, true))
+                        input, sdf, sampled, true, repaired, true, false, conn->turn_type))
                     continue;
                 const CurveRisk risk = assessCurveRisk(
                     repaired, input, sdf, sampled, true);
                 if (risk.physical() || !isFinalOrdinaryShapeAcceptable(
                         repaired, entry.first, entry.second,
-                        exit_.first, exit_.second))
+                        exit_.first, exit_.second, conn->turn_type))
                     continue;
                 setConnectivityCurveGeometry(results[ri->second], repaired);
                 validate(results[ri->second], input, sdf);
@@ -8662,29 +8933,24 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 if (chord_len < 1e-6)
                     continue;
 
+                // 家族阶梯只依赖成员、输入与对齐配置，与576项偏置/alpha候选无关。
+                // 提到候选循环外复用，保持每一项实际几何和审计门禁完全一致。
+                double entry_stagger=0.0,exit_stagger=0.0,family_stagger_step=0.0;
+                const double stagger=uturnSharedEndpointStagger(*conn,input,cluster_solver_,
+                    direction_cfg_.uturn_alignment_scope,&family_stagger_step,&entry_stagger,&exit_stagger);
+
                 for (double station_offset : family_station_offsets) {
                     const double target_station =
                         std::isfinite(family_info.aligned_station)
                             ? family_info.aligned_station + station_offset
                             : family_info.aligned_station;
+                    double min_lead0=family_info.lead0,min_lead1=family_info.lead1;
+                    family_builder.enforceAlignmentStation(entry.first,entry.second,exit_.first,
+                        exit_.second,target_station,min_lead0,min_lead1);
                     for (double entry_bias : family_bias_values) {
                         for (double exit_bias : family_bias_values) {
                             for (double alpha : family_arc_alphas) {
                                 ++pool_trials[fi];
-                                double min_lead0 = family_info.lead0;
-                                double min_lead1 = family_info.lead1;
-                                family_builder.enforceAlignmentStation(
-                                    entry.first, entry.second, exit_.first,
-                                    exit_.second, target_station,
-                                    min_lead0, min_lead1);
-                                double entry_stagger = 0.0;
-                                double exit_stagger = 0.0;
-                                double family_stagger_step = 0.0;
-                                const double stagger = uturnSharedEndpointStagger(
-                                    *conn, input, cluster_solver_,
-                                    direction_cfg_.uturn_alignment_scope,
-                                    &family_stagger_step, &entry_stagger,
-                                    &exit_stagger);
                                 // family_stagger_step=0 deliberately disables the
                                 // per-member reverse-bias clamp. The baseline ladder
                                 // remains in entry/exit_stagger; the extra bias is now
@@ -8875,7 +9141,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 const OrdinarySingleCubicHandleBounds external_bounds =
                     ordinarySingleCubicHandleBounds(
                         entry.first, entry.second, exit_.first, exit_.second,
-                        false);
+                        true);
                 const std::vector<double> external_fractions = {
                     0.02, 0.06, 0.12, 0.18, 0.20, 0.30, 0.34, 0.38,
                     0.42, 0.48, 0.68, 0.85, 1.0};
@@ -8899,12 +9165,27 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         trials.push_back(std::move(candidate));
                     }
                 }
+                const bool has_physical_safe_single =
+                    std::any_of(trials.begin(), trials.end(),
+                        [&](const BezierCurve& candidate) {
+                            if (candidate.numSegments() != 1 ||
+                                !ordinarySingleCubicControlsValid(
+                                    candidate, entry.first, entry.second,
+                                    exit_.first, exit_.second, 1e-5, true) ||
+                                curveSelfIntersectsBusiness(candidate, 1.0))
+                                return false;
+                            const bool shape_ok = turn_strength < 0.25
+                                ? isStraightLikeShapeAcceptable(
+                                      candidate, chord.norm())
+                                : isNonUTurnTurnShapeAcceptable(
+                                      candidate, chord.norm(), turn_strength);
+                            return shape_ok && !assessCurveRisk(
+                                candidate, input, sdf, {}, true, false).physical();
+                        });
                 const bool allow_waypoint = turn_strength < 0.25 &&
-                    chord.norm() > 15.0;
-                // 基线曲线可能已经通过宽松的 Boundary 判定，但它的首选单段
-                // 仍可能被 RoadEdge 阻塞；secondary 则需要和 primary 一起换到
-                // 同一组 late-waypoint 走廊。两项都由闭包状态/候选风险决定，
-                // 与路口或连接的外部 ID 无关。
+                    chord.norm() > 15.0 && !has_physical_safe_single;
+                // 多段外部候选只在上述把手域内不存在物理安全单段时生成；
+                // 共享簇的配对关系不能独立改变普通连通的段数。
                 const CurveRisk preferred_risk = assessCurveRisk(
                     preferred_single, input, sdf, {}, true, false);
                 const bool preferred_single_boundary_blocked =
@@ -9800,9 +10081,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 continue;
             const double turn_strength = std::abs(cross2d(
                 entry.second.normalized(), chord.normalized()));
-            if (turn_strength <= kOrdinaryTurnStrengthThreshold ||
-                isNonUTurnTurnShapeAcceptable(
-                    *result.curve, chord.norm(), turn_strength))
+            if (isFinalOrdinaryShapeAcceptable(*result.curve,entry.first,entry.second,
+                    exit_.first,exit_.second,conn->turn_type))
                 continue;
             auto siblings = buildSiblings(
                 result.id, final_curves, cluster_solver_,
@@ -10066,13 +10346,18 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             const Vec2d t0 = entry.second.normalized();
             const Vec2d t1 = exit_.second.norm() > 1e-8
                 ? exit_.second.normalized() : chord.normalized();
+            // 整族已有物理安全、形态合格的共同初值时，不再按单条自然偏差改写。
+            // 它仍可由后面的联合域调整；这里的逐条恢复会打散51族和32/33次序。
+            if(ordered_fan_seeds.count(result.id) &&
+                isFinalOrdinaryShapeAcceptable(*result.curve,entry.first,t0,exit_.first,t1,conn->turn_type) &&
+                !assessCurveRisk(*result.curve,input,sdf,{},true).physical())continue;
             const double turn_strength = std::abs(cross2d(t0, chord.normalized()));
             const bool is_turn = turn_strength > kOrdinaryTurnStrengthThreshold;
             const BezierCurve preferred = ordinary_initializer.buildPreferredSingleCubic(
-                entry.first, t0, exit_.first, t1);
+                entry.first, t0, exit_.first, t1, conn->turn_type);
             if (preferred.empty() || preferred.numSegments() != 1 ||
                 !ordinarySingleCubicControlsValid(
-                    preferred, entry.first, t0, exit_.first, t1, 1e-5, true) ||
+                    preferred, entry.first, t0, exit_.first, t1, 1e-5, true, conn->turn_type) ||
                 !(is_turn
                     ? isNonUTurnTurnShapeAcceptable(
                           preferred, chord.norm(), turn_strength)
@@ -10088,8 +10373,17 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 result.id, *result.curve, results, final_idx,
                 constrainedNeighborMap(results, cluster_solver_),
                 kClusterEndpointTol);
+            // 显式直行的方向域修正用于恢复多段或违规曲线。当前已是合法、物理
+            // 安全且零同簇冲突的单段时保留其几何，避免仅因首选把手更新而把
+            // 原本更平直的表达改成横偏更大的参考形态。
+            if (conn->turn_type == ConnTurnType::Straight &&
+                result.curve->numSegments() == 1 && old_cross == 0 &&
+                isFinalOrdinaryShapeAcceptable(*result.curve, entry.first, t0,
+                    exit_.first, t1, conn->turn_type) &&
+                !assessCurveRisk(*result.curve, input, sdf, sampled, true).physical())
+                continue;
             const auto bounds = ordinarySingleCubicHandleBounds(
-                entry.first, t0, exit_.first, t1, true);
+                entry.first, t0, exit_.first, t1, true, conn->turn_type);
             const double preferred_h0 =
                 (preferred.segs.front().ctrl[1] - entry.first).norm();
             const double preferred_h1 =
@@ -10097,6 +10391,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             BezierCurve best_candidate;
             double best_deviation = std::numeric_limits<double>::infinity();
             double best_curvature = std::numeric_limits<double>::infinity();
+            bool preferred_exact_found = false;
             for (double f0 : {1.0, 0.95, 0.90, 0.85, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30}) {
                 for (double f1 : {1.0, 0.95, 0.90, 0.85, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30}) {
                     const double h0 = std::max(
@@ -10111,7 +10406,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     BezierCurve candidate;
                     candidate.segs.push_back(segment);
                     if (!ordinarySingleCubicControlsValid(
-                            candidate, entry.first, t0, exit_.first, t1, 1e-5, true) ||
+                            candidate, entry.first, t0, exit_.first, t1, 1e-5, true, conn->turn_type) ||
                         !(is_turn
                             ? isNonUTurnTurnShapeAcceptable(
                                   candidate, chord.norm(), turn_strength)
@@ -10136,8 +10431,17 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         best_candidate = candidate;
                         best_deviation = deviation;
                         best_curvature = curvature;
+                        // 偏差下界为零；首选形态一旦通过全部物理和
+                        // 同簇门禁，后续更小把手不可能改善目标，可立即
+                        // 收口，避免对每条连接重复评估剩余99个候选。
+                        if (deviation <= 1e-9)
+                            preferred_exact_found = true;
                     }
+                    if (preferred_exact_found)
+                        break;
                 }
+                if (preferred_exact_found)
+                    break;
             }
             if (best_candidate.empty())
                 continue;
@@ -10148,12 +10452,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         }
     }
 
-    // 自然形态恢复会改变共享道路上的兄弟曲线；此前已经完成的 Boundary
-    // 绕行因此可能重新与兄弟相交（典型是 55 恢复平衡单段后，56 的两段
-    // 路缘绕行仍沿旧的 55 侧通过）。对这类普通曲线做一次有界的 Boundary
-    // 重搜，让已有端帽/开口候选在最新兄弟快照下重新排序。只有当前确有
-    // 同簇交叉才触发，候选仍必须完整通过 Boundary、Obstacle、Fence、形态
-    // 和同簇交叉数门禁，不会把普通曲线无条件改成多段。
+    // Boundary重搜只修当前真实物理问题；单纯同簇交叉由后面的联合域处理。
+    // 不能因邻居变化就把物理安全曲线改成独立避让形态，这会打散已审计的整族
+    // 通道并无必要地升段。候选仍须通过物理、形态及同簇门禁。
     {
         auto final_idx = resultIndexById(results);
         auto final_curves = curveMapFromResults(results);
@@ -10168,6 +10469,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             const Vec2d chord = exit_.first - entry.first;
             if (chord.norm() < 1e-8 || entry.second.norm() < 1e-8)
                 continue;
+            if(!assessCurveRisk(*result.curve,input,sdf,{},true).physical())continue;
             const int current_cross = constrainedCrossCountForId(
                 result.id, *result.curve, results, final_idx,
                 constrainedNeighborMap(results, cluster_solver_),
@@ -10181,9 +10483,11 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             BezierCurve repaired = *result.curve;
             if (!tryBoundarySafeCandidate(
                     entry.first, entry.second, exit_.first, exit_.second,
-                    input, sdf, sampled, true, repaired, true))
+                    input, sdf, sampled, true, repaired, true, false, conn->turn_type))
                 continue;
             if (repaired.empty() ||
+                !isFinalOrdinaryShapeAcceptable(repaired,entry.first,entry.second,
+                    exit_.first,exit_.second,conn->turn_type) ||
                 constrainedCrossCountForId(
                     result.id, repaired, results, final_idx,
                     constrainedNeighborMap(results, cluster_solver_),
@@ -10196,6 +10500,78 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         }
     }
 
+    // 早期逐条修复会改写族种子。进入最终闭包前，按完整族复查已有安全共同通道，
+    // 只在物理风险下降，或内部冲突下降且外部冲突不增加时原子恢复。
+    // 种子不是固定形态；恢复后的全部成员仍参与下面的跨端点联合选择。
+    {
+        const auto idx=resultIndexById(results);
+        std::map<std::string,std::vector<ConnId>> families;
+        for(const auto& seed:ordered_fan_seeds) {
+            const auto* c=scene.view.connectivity(seed.first);
+            families[c->entry_lane_id+":"+c->exitGroupId+":"+std::to_string(int(c->turn_type))].push_back(c->id);
+        }
+        const auto conflict=[&](const ConnId& a,const BezierCurve& x,const ConnId& b,const BezierCurve& y) {
+            return parallelFanHandlesOutOfOrder(x,y) || curvesHaveForbiddenAdherenceForAudit(x,y,0.15,1e-4) ||
+                (cluster_solver_.exemptionOf(a,b)!=CrossExemption::StructuralCross && curvesIntersectBusiness(x,y,0.15));
+        };
+        for(const auto& family:families) {
+            const std::set<ConnId> ids(family.second.begin(),family.second.end());
+            int before_physical=0,before_internal=0,before_external=0,after_internal=0,after_external=0;
+            bool complete=true,introduces_external=false;
+            double before_low[2]={1e9,1e9},before_high[2]={-1e9,-1e9};
+            double after_low[2]={1e9,1e9},after_high[2]={-1e9,-1e9};
+            int coherent_members=0;
+            for(const auto& id:ids) {
+                const auto it=idx.find(id);
+                if(it==idx.end() || !results[it->second].curve){complete=false;break;}
+                if(assessCurveRisk(ordered_fan_seeds.at(id),input,sdf,{},true).physical()){complete=false;break;}
+                before_physical+=assessCurveRisk(*results[it->second].curve,input,sdf,{},true).physical();
+                const auto* conn=scene.view.connectivity(id);
+                const auto en=scene.view.entryFrame(conn->entry_lane_id),ex=scene.view.exitFrame(conn->exit_lane_id);
+                const auto natural=OrdinaryCurveInitializer().buildPreferredSingleCubic(en.first,en.second,ex.first,ex.second,conn->turn_type);
+                // 真实避让成员不强求自然形态相似；只比较天然可通行成员的把手相对变化。
+                if(natural.empty() || assessCurveRisk(natural,input,sdf,{},true).physical())continue;
+                ++coherent_members;
+                const double length=std::max(1.0,(ex.first-en.first).norm());
+                const auto residual=[&](const BezierCurve& c,int k) {
+                    return (k==0 ? (c.segs.front().ctrl[1]-natural.segs.front().ctrl[1]).dot(en.second.normalized()) :
+                        (c.segs.back().ctrl[2]-natural.segs.back().ctrl[2]).dot(ex.second.normalized()))/length;
+                };
+                for(int k=0;k<2;++k) {
+                    const double old=residual(*results[it->second].curve,k),next=residual(ordered_fan_seeds.at(id),k);
+                    before_low[k]=std::min(before_low[k],old);before_high[k]=std::max(before_high[k],old);
+                    after_low[k]=std::min(after_low[k],next);after_high[k]=std::max(after_high[k],next);
+                }
+            }
+            if(!complete)continue;
+            for(const auto& pair:cluster_solver_.pairs()) {
+                const bool a=ids.count(pair.id_a),b=ids.count(pair.id_b);
+                if(!a && !b)continue;
+                const auto ai=idx.find(pair.id_a),bi=idx.find(pair.id_b);
+                if(ai==idx.end()||bi==idx.end()||!results[ai->second].curve||!results[bi->second].curve)continue;
+                const auto& x=*results[ai->second].curve;const auto& y=*results[bi->second].curve;
+                const int old=conflict(pair.id_a,x,pair.id_b,y);
+                const int next=conflict(pair.id_a,a ? ordered_fan_seeds.at(pair.id_a) : x,
+                    pair.id_b,b ? ordered_fan_seeds.at(pair.id_b) : y);
+                (a&&b ? before_internal : before_external)+=old;
+                (a&&b ? after_internal : after_external)+=next;
+                if(!(a&&b) && next && !old)introduces_external=true;
+            }
+            const bool coherent_improves=coherent_members>1 &&
+                (after_high[0]-after_low[0]+after_high[1]-after_low[1]+0.02 <
+                 before_high[0]-before_low[0]+before_high[1]-before_low[1]);
+            // 物理优先级沿用生成器既有规则；仅保序恢复不能把违约搬给族外成员。
+            if(after_internal!=0 || (before_physical==0 &&
+                ((before_internal==0 && !coherent_improves) || introduces_external || after_external>before_external)))continue;
+            std::vector<CurvePatchEntry> patch;
+            for(const auto& id:ids)patch.push_back(CurvePatchEntry{id,ordered_fan_seeds.at(id)});
+            AtomicCurvePatch().apply(patch,results,[&](ConnectivityCurve& cc,const BezierCurve& c) {
+                setConnectivityCurveGeometry(cc,c);validate(cc,input,sdf);
+            });
+            if(isgProfile())fprintf(stderr,"[ORDERED-FAN-RECOVER] %s physical=%d internal=%d/%d external=%d/%d\n",
+                family.first.c_str(),before_physical,before_internal,after_internal,before_external,after_external);
+        }
+    }
     // 最终普通曲线收口必须按共享端点族联合求解。逐条恢复会出现这样的闭环：
     // 第一条曲线在当时的兄弟快照中可接受，第二条随后改变扇出顺序，最后又把
     // 第一条恢复成越过方向交点的大把手，导致真实中段相交。这里仅对已经发现
@@ -10240,7 +10616,16 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         struct StrictOrdinaryCandidate {
             BezierCurve curve;
             SampledCurve sampled;
+            AdherencePolylineIndex adherence_index;  // 按需缓存公共64点采样及保守剪枝索引。
+            // 自然参照单独占优先级0，其他候选为1。方位档位的负分奖励只能
+            // 在回退候选内排序，不能挤掉无避让时同转向族的共同自然表达。
+            std::size_t reference_priority = 1;
             double score = std::numeric_limits<double>::infinity();
+
+            bool precedes(const StrictOrdinaryCandidate& other) const {
+                return std::tie(reference_priority, score) <
+                    std::tie(other.reference_priority, other.score);
+            }
         };
         const auto strict_family_pair_required =
             [&](const ConnId& a, const ConnId& b) {
@@ -10250,10 +10635,11 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             };
 
         // 这些档位只用于最终族收口，不是连续优化器的参数网格。保留覆盖
-        // 低/中/高把手的代表点即可；过密网格会在 min/max 钳制后产生大量
-        // 相同几何，既没有新增可行形状，也会把无解族的回溯时间放大。
+        // 低/中/高把手的对称代表点；1/3、1/2、2/3 与回归中的物理
+        // 探测档位一致。过密网格会在 min/max 钳制后产生大量相同几何，
+        // 既没有新增可行形状，也会把无解族的回溯时间放大。
         const std::vector<double> handle_fractions = {
-            0.02, 0.06, 0.12, 0.20, 0.32, 0.48, 0.68, 0.85, 1.0};
+            0.02, 0.06, 0.12, 0.20, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.8, 1.0};
         // 短转向的物理可行区可能只落在高把手区间的一条窄带内（例如
         // 100000443 的连接 5）。只增加该区间的有限细分，不把长转向的
         // 全部组合数按比例放大，避免无解族重新触发全局穷举。
@@ -10265,6 +10651,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         // 100000443 的连接 9 所需的约 0.42 比例；不扩大三元以上族的
         // 组合空间。
         const std::vector<double> long_pair_handle_fractions = {
+            // 早绕近端边缘需要非对称把手；只采0.02/0.06/0.12及
+            // 0.85/1.0会漏掉短入口把手配长出口把手的窄可行带。
+            0.04, 0.08, 0.10, 0.80, 0.90, 0.95,
             0.14, 0.16, 0.17, 0.18, 0.19, 0.20,
             0.30, 0.32, 0.33, 0.34, 0.35, 0.36,
             0.38, 0.40, 0.418, 0.41812, 0.42, 0.44, 0.46};
@@ -10285,13 +10674,13 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             [&](const Vec2d& entry_point, const Vec2d& t0,
                 const Vec2d& exit_point, const Vec2d& t1,
                 double chord_len, double turn_strength,
-                BezierCurve& out) {
+                ConnTurnType declared_turn, BezierCurve& out) {
                 out = OrdinaryCurveInitializer().buildPreferredSingleCubic(
-                    entry_point, t0, exit_point, t1);
+                    entry_point, t0, exit_point, t1, declared_turn);
                 if (out.numSegments() != 1)
                     return false;
                 if (!ordinarySingleCubicControlsValid(
-                        out, entry_point, t0, exit_point, t1, 1e-5, false) ||
+                    out, entry_point, t0, exit_point, t1, 1e-5, true, declared_turn) ||
                     curveSelfIntersectsBusiness(out, 1.0))
                     return false;
                 return turn_strength <= 0.25
@@ -10304,20 +10693,18 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         // 宽池只用于二元族，后续仍收口到 24 个代表候选。
         constexpr std::size_t kMaxStrictPairPoolCandidates = 512;
         const Polygon2d* strict_fence_outline =
-            !input.area.is_rough && !input.area.geometry.outer.empty()
+            !input.area.geometry.outer.empty()
                 ? &input.area.geometry : nullptr;
         // Boundary 的中心侧可靠性和链连接关系只依赖输入，不依赖候选曲线。
         // 在族阶段复用该快照，避免每个候选都重复执行 O(Boundary^2) 的连接扫描。
         const std::vector<BoundarySafetySegment> strict_boundary_segments =
             buildBoundarySafetySegments(
                 input.boundaries, boundarySafetyCenter(input), nullptr,
-                strict_fence_outline);
-        // 最终普通族的真实曲线判定必须与输出审计保持一致。共享入口/出口
-        // 的端点附近，采样折线会把二阶分离误判为相交；1.5m 只豁免该
-        // 连接点邻域，远离端点的相交仍由同一业务判定硬性拒绝。控制折线
-        // 前兆继续使用 kClusterEndpointTol，不能借此放宽族序。
+                strict_fence_outline, &input.lanes);
+        // 共享端点只豁免30cm的采样邻域，与全局同簇修复保持一致；远离端点的
+        // 相交仍由同一业务判定硬性拒绝，避免宽松的1.5m容差漏掉中段交叉。
         constexpr double kOrdinaryFamilyCurveCrossTol =
-            kSharedEndpointPairCrossTol;
+            kStrictSameClusterEndpointTol;
         auto assessStrictOrdinaryPhysical =
             [&](const BezierCurve& candidate,
                 // Keep candidate admission on the same sampling resolution as
@@ -10326,22 +10713,29 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 // a curve that the 0.18m audit correctly accepts.
                 double sample_spacing = 0.18) {
                 CurveRisk risk;
-                // 纯边界路口没有障碍物，SDF 查询既不会改变结果又会在候选
-                // 收口阶段重复扫描整条曲线；只有存在障碍物时才需要计算。
-                const double ms = input.obstacles.empty()
-                    ? 0.0 : minSDFAlongCurveAdaptive(candidate, sdf);
-                risk.obstacle = !input.obstacles.empty() &&
-                    (curveIntersectsObstacles(candidate, input.obstacles) || ms < 0.0);
+                // 此闭包只用于候选物理准入（physical布尔值）；先筛边界、
+                // 净距和围栏，命中任意硬约束即拒绝，避免必拒候选重复扫描
+                // 障碍物SDF。安全候选仍逐项通过原同采样精度的全部门禁。
                 const BoundarySafetyResult boundary = curveBoundarySafety(
                     candidate, strict_boundary_segments, 128,
                     kConnectionPointTolerance, 0.10, 0.05, sample_spacing);
                 risk.boundary = boundary.intersects || boundary.outside_road_edge;
-                if (roadEdgeClearanceViolation(
-                        candidate, input.boundaries, input.mode) > 0.0)
+                if (risk.boundary) return risk;
+                const double road_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+                if (road_clearance > 0.0 && roadEdgeClearanceDeficit(
+                        measureRoadEdgeClearanceAlongCurve(candidate, input.boundaries,
+                            road_clearance, kConnectionPointTolerance, true),
+                        road_clearance) > kRoadEdgeClearanceRoundingTol)
                     risk.boundary = true;
-                risk.fence = !input.area.is_rough &&
-                    (!input.area.geometry.outer.empty() &&
-                     curveLeavesFence(candidate, input.area.geometry));
+                if (risk.boundary) return risk;
+                risk.fence = !input.area.geometry.outer.empty() &&
+                    curveLeavesFence(candidate, input.area.geometry);
+                if (risk.fence) return risk;
+                // 硬几何已命中时不再查询SDF；否则只在原阈值0的首个
+                // 负距离见证处停止，不能降低安全候选的采样密度或净距。
+                risk.obstacle = !input.obstacles.empty() &&
+                    (curveIntersectsObstacles(candidate, input.obstacles) ||
+                     minSDFAlongCurveAdaptive(candidate, sdf, true) < 0.0);
                 return risk;
             };
         // 严格族候选可能在多个收口轮次中重复出现；其物理风险只由几何和
@@ -10350,12 +10744,17 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         std::unordered_map<std::string, bool> strict_physical_memo;
         auto strict_curve_key = [](const BezierCurve& curve) {
             std::string key;
-            char buffer[96];
+            // 缓存与去重必须使用精确控制点，不能把九位小数相同但位于硬
+            // 约束两侧的曲线合并。二进制键也避免候选两两去重时反复格式化。
+            const std::size_t count = curve.segs.size();
+            key.reserve(sizeof(count) + count * 8 * sizeof(double));
+            key.append(reinterpret_cast<const char*>(&count), sizeof(count));
             for (const auto& segment : curve.segs) {
                 for (const auto& point : segment.ctrl) {
-                    std::snprintf(buffer, sizeof(buffer), "%.9f,%.9f;",
-                                  point.x(), point.y());
-                    key += buffer;
+                    for (int axis = 0; axis < 2; ++axis) {
+                        const double value = point[axis];
+                        key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+                    }
                 }
             }
             return key;
@@ -10375,10 +10774,30 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         const auto strictCandidateHasRoadEdgeRisk =
             [&](const BezierCurve& candidate) {
                 return roadEdgeClearanceViolation(
-                           candidate, input.boundaries, input.mode) > 0.0;
+                           candidate, input.boundaries, input.mode) >
+                       kRoadEdgeClearanceRoundingTol;
+            };
+        // 参考通道补候选会反复与同一宽池配对。缓存公共64点采样的
+        // 贴合索引，保持独立公共判据与容差，避免逐对重建折线/方向/包围盒。
+        std::unordered_map<std::string, AdherencePolylineIndex> strict_adherence_memo;
+        const auto strictAdherenceIndex = [&](const BezierCurve& curve,
+                                               const std::string& key)
+                -> const AdherencePolylineIndex& {
+            auto it = strict_adherence_memo.find(key);
+            if (it == strict_adherence_memo.end())
+                it = strict_adherence_memo.emplace(key,
+                    buildAdherencePolylineIndex(curve.sample(64))).first;
+            return it->second;
+        };
+        const auto strictPairHasExactAdherence =
+            [&](const BezierCurve& a, const BezierCurve& b) {
+                return indexedPolylinesHaveForbiddenAdherenceForAudit(
+                    strictAdherenceIndex(a, strict_curve_key(a)),
+                    strictAdherenceIndex(b, strict_curve_key(b)),
+                    kStrictSameClusterEndpointTol, 1e-4);
             };
         std::unordered_map<std::string, bool> strict_exact_pair_memo;
-        auto strictPairHasExactCross =
+        auto strictPairHasExactConflict =
             [&](const BezierCurve& a, const BezierCurve& b) {
                 std::string a_key = strict_curve_key(a);
                 std::string b_key = strict_curve_key(b);
@@ -10388,22 +10807,40 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 auto memo = strict_exact_pair_memo.find(key);
                 if (memo != strict_exact_pair_memo.end())
                     return memo->second;
+                const double endpoint_tol = kStrictSameClusterEndpointTol;
                 const bool crosses = curvesIntersectBusiness(
-                    a, b, (a.numSegments() > 1 || b.numSegments() > 1)
-                        ? kStrictSameClusterEndpointTol
-                        : kSharedEndpointPairCrossTol);
+                    a, b, endpoint_tol) ||
+                    strictPairHasExactAdherence(a, b);
                 strict_exact_pair_memo.emplace(key, crosses);
                 return crosses;
             };
+        const auto strictPairConflictByIds =
+            [&](const ConnId& id_a, const BezierCurve& a,
+                const ConnId& id_b, const BezierCurve& b) {
+                const auto* ca=scene.view.connectivity(id_a);const auto* cb=scene.view.connectivity(id_b);
+                if(shared_straight_contract_ids.count(id_a) && shared_straight_contract_ids.count(id_b) &&
+                    ca->entry_lane_id==cb->entry_lane_id && ca->exitGroupId==cb->exitGroupId &&
+                    (!straightFamilyEntryPairCompatible(a,b) || straightFamilyControlChainsCross(a,b)))return true;
+                if (parallelFanHandlesOutOfOrder(a,b)) return true;
+                if (cluster_solver_.exemptionOf(id_a, id_b) == CrossExemption::StructuralCross)
+                    return strictPairHasExactAdherence(a, b);
+                return strictPairHasExactConflict(a, b);
+            };
 
-        // 为一个失败的普通族按外部阻塞兄弟补齐最小影响闭包。闭包成员仍只
-        // 使用单段 G1 cubic 的轴上把手候选；所有闭包内外的同簇关系都要求
-        // 候选彻底无交叉/接触，因而不会把“先制造一个新违约、下一轮再修”
-        // 的中间状态提交到结果中。
+        // 为一个失败的普通族按外部阻塞兄弟补齐最小影响闭包。候选由轴上单段
+        // 把手及共享参考通道构成；所有闭包内外的同簇关系仍要求无交叉/贴合，
+        // 因而不会把“先制造一个新违约、下一轮再修”的中间状态提交到结果中。
         constexpr std::size_t kMaxStrictClosurePoolCandidates = 64;
+        // 最终跨端点闭包可向候选构造器注入时限；前面的共享端点族搜索不受
+        // 该局部预算影响。候选构造中断时，调用方必须将其视为预算耗尽。
+        std::function<bool()> strict_pool_stop;
         auto build_strict_closure_pool =
             [&](const ConnId& id, std::vector<StrictOrdinaryCandidate>& out,
                 std::size_t max_candidates) {
+                const auto interrupted = [&]() {
+                    return strict_pool_stop && strict_pool_stop();
+                };
+                if (interrupted()) return false;
                 auto ri = final_idx.find(id);
                 const Connectivity* conn = scene.view.connectivity(id);
                 if (ri == final_idx.end() || !results[ri->second].curve ||
@@ -10420,11 +10857,78 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     ? entry.second.normalized() : chord.normalized();
                 const Vec2d t1 = exit_.second.norm() > 1e-8
                     ? exit_.second.normalized() : chord.normalized();
-                const double turn_strength = std::abs(
-                    cross2d(t0, chord.normalized()));
+                // 显式左右转使用转向形态门禁，避免近弦入口被错判为直行。
+                const double turn_strength = effectiveOrdinaryTurnStrength(
+                    conn->turn_type, std::abs(cross2d(t0, chord.normalized())));
                 const auto bounds = ordinarySingleCubicHandleBounds(
-                    entry.first, t0, exit_.first, t1, false);
+                    entry.first, t0, exit_.first, t1, true, conn->turn_type);
+                // 候选建池必须与提交共用普通形态判据；旧helper在显式直行但
+                // 道路偏斜时可把过弯单段放进池，最终整批解却因该成员被拒绝。
+                auto admission_context=CurveGenerationContextBuilder().build(scene,*conn,
+                    direction_cfg_.uturn_alignment_scope,&cluster_solver_);
+                admission_context.profile.check_ordinary_min_segments=false;
                 std::vector<double> fractions = handle_fractions;
+                std::vector<double> ordered_start_fractions;
+                std::vector<double> ordered_end_fractions;
+                // 共享端点族按相对端点切向的转向方位生成单调把手档位。
+                // 共享入口时按退出方位排列出口把手，共享出口时按进入方位
+                // 排列入口把手；其余档位仍作为几何约束下的候选回退。
+                for (const auto& family_item : endpoint_families) {
+                    const bool shared_entry = family_item.first ==
+                        "entry:" + conn->entry_lane_id;
+                    const bool shared_exit = family_item.first ==
+                        "exit:" + conn->exit_lane_id;
+                    // 方位档位只增加每条曲线常数个候选，不按整族枚举组合；
+                    // 因此大于8条的共享族也必须参与排序（目标样例为11条）。
+                    if ((!shared_entry && !shared_exit) ||
+                        family_item.second.size() < 2)
+                        continue;
+                    std::vector<std::pair<double, ConnId>> bearings;
+                    for (const ConnId& member_id : family_item.second) {
+                        const Connectivity* member =
+                            scene.view.connectivity(member_id);
+                        if (!member) continue;
+                        const auto member_entry = scene.view.entryFrame(
+                            member->entry_lane_id);
+                        const auto member_exit = scene.view.exitFrame(
+                            member->exit_lane_id);
+                        Vec2d axis = shared_entry
+                            ? member_entry.second : -member_exit.second;
+                        Vec2d direction = shared_entry
+                            ? member_exit.first - member_entry.first
+                            : member_entry.first - member_exit.first;
+                        if (axis.norm() < 1e-8 || direction.norm() < 1e-8)
+                            continue;
+                        axis.normalize();
+                        direction.normalize();
+                        bearings.emplace_back(
+                            std::atan2(cross2d(axis, direction),
+                                       axis.dot(direction)), member_id);
+                    }
+                    std::sort(bearings.begin(), bearings.end(),
+                        [](const std::pair<double, ConnId>& a,
+                           const std::pair<double, ConnId>& b) {
+                            return std::tie(a.first, a.second) <
+                                   std::tie(b.first, b.second);
+                        });
+                    auto rank = std::find_if(bearings.begin(), bearings.end(),
+                        [&](const std::pair<double, ConnId>& item) {
+                            return item.second == id;
+                        });
+                    if (rank == bearings.end() || bearings.size() < 2)
+                        continue;
+                    const double position = static_cast<double>(
+                        std::distance(bearings.begin(), rank)) /
+                        static_cast<double>(bearings.size() - 1);
+                    const double ordered = 0.12 + 0.76 * position;
+                    auto& target = shared_entry
+                        ? ordered_end_fractions : ordered_start_fractions;
+                    target.push_back(ordered);
+                }
+                fractions.insert(fractions.end(), ordered_start_fractions.begin(),
+                                 ordered_start_fractions.end());
+                fractions.insert(fractions.end(), ordered_end_fractions.begin(),
+                                 ordered_end_fractions.end());
                 if (chord.norm() <= 15.0)
                     fractions.insert(fractions.end(),
                                      short_turn_handle_fractions.begin(),
@@ -10435,6 +10939,13 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                      long_pair_handle_fractions.begin(),
                                      long_pair_handle_fractions.end());
                 const BezierCurve& current = *results[ri->second].curve;
+                // 明确转向但入口近弦时，安全通道常需要短入口/长出口把手。
+                // 仅在当前物理违约时补齐有界档位，避免粗网格把窄可行域误判为空。
+                if (isDeclaredOrdinaryTurn(conn->turn_type) &&
+                    std::abs(cross2d(t0, chord.normalized())) <= 0.25 &&
+                    strictCandidateHasExactPhysicalRisk(current))
+                    for (int step = 1; step <= 25; ++step)
+                        fractions.push_back(0.04 * step);
                 const double current_h0 =
                     (current.segs.front().ctrl[1] - entry.first).dot(
                         bounds.start_dir);
@@ -10484,15 +10995,30 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     BezierCurve natural;
                     if (strict_natural_reference_candidate(
                             entry.first, t0, exit_.first, t1, chord.norm(),
-                            turn_strength, natural)) {
+                            turn_strength, conn->turn_type, natural)) {
                         StrictOrdinaryCandidate item;
                         item.curve = std::move(natural);
+                        item.reference_priority = 0;
                         item.score = -1.0;
                         pending.push_back(std::move(item));
                     }
                 }
+                // 参照形态和当前两段基线同样参与去重；每条控制点键只构造
+                // 一次，避免宽池按候选数平方重复格式化/比较已有候选。
+                std::unordered_set<std::string> pending_keys;
+                for (const auto& item : pending)
+                    pending_keys.insert(strict_curve_key(item.curve));
+                bool pool_interrupted = false;
                 for (double f0 : fractions) {
+                    if (interrupted()) {
+                        pool_interrupted = true;
+                        break;
+                    }
                     for (double f1 : fractions) {
+                        if (interrupted()) {
+                            pool_interrupted = true;
+                            break;
+                        }
                         const double h0 = std::max(
                             bounds.start_min,
                             std::min(bounds.start_max, f0 * bounds.start_max));
@@ -10508,7 +11034,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         candidate.segs.push_back(segment);
                         if (!ordinarySingleCubicControlsValid(
                                 candidate, entry.first, t0,
-                                exit_.first, t1, 1e-5, false) ||
+                                exit_.first, t1, 1e-5, true, conn->turn_type) ||
                             curveSelfIntersectsBusiness(candidate, 1.0))
                         {
                             ++control_rejects;
@@ -10524,14 +11050,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                             continue;
                         }
                         const std::string key = strict_curve_key(candidate);
-                        bool duplicate = false;
-                        for (const auto& existing : pending) {
-                            if (strict_curve_key(existing.curve) == key) {
-                                duplicate = true;
-                                break;
-                            }
-                        }
-                        if (duplicate)
+                        if (!pending_keys.insert(key).second)
                             continue;
                         StrictOrdinaryCandidate item;
                         item.curve = std::move(candidate);
@@ -10539,15 +11058,36 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                             std::abs(current_h0 - h0) + std::abs(current_h1 - h1) +
                             0.50 * std::abs(item.curve.arcLength() / chord.norm() - 1.10) +
                             item.curve.maxCurvature(40) + 0.01 * item.curve.arcLength();
+                        const double start_fraction = h0 /
+                            std::max(1e-8, bounds.start_max);
+                        const double end_fraction = h1 /
+                            std::max(1e-8, bounds.end_max);
+                        const auto matches_ordered = [](
+                                double value,
+                                const std::vector<double>& ordered_values) {
+                            return std::any_of(ordered_values.begin(),
+                                ordered_values.end(), [&](double preferred) {
+                                    return std::abs(value - preferred) <= 1e-6;
+                                });
+                        };
+                        if (matches_ordered(start_fraction,
+                                            ordered_start_fractions) ||
+                            matches_ordered(end_fraction,
+                                            ordered_end_fractions))
+                            item.score -= 100.0;
                         pending.push_back(std::move(item));
                     }
+                    if (pool_interrupted) break;
                 }
                 std::sort(pending.begin(), pending.end(),
                           [](const StrictOrdinaryCandidate& a,
                              const StrictOrdinaryCandidate& b) {
-                              return a.score < b.score;
+                              return a.precedes(b);
                           });
                 for (auto& item : pending) {
+                    if (interrupted()) break;
+                    if(evaluateOrdinaryShape(item.curve,admission_context,GenerationState()).state==
+                        ConstraintState::Violated)continue;
                     const std::string key = strict_curve_key(item.curve);
                     bool physical = false;
                     auto memo = strict_physical_memo.find(key);
@@ -10566,9 +11106,1092 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     if (out.size() >= max_candidates)
                         break;
                 }
+                // 初始池优先保留单段，把物理安全但与兄弟冲突的单段交给
+                // 最终联合求解；本层不凭单一配对失败就拆段。最终闭包会在
+                // 单段覆盖耗尽后按总附加段数追加和选择必要的少段通道。
+                const bool has_safe_single = std::any_of(
+                    out.begin(), out.end(), [](const StrictOrdinaryCandidate& item) {
+                        return item.curve.numSegments() == 1;
+                    });
+                if (has_safe_single)
+                    out.erase(std::remove_if(out.begin(), out.end(),
+                        [](const StrictOrdinaryCandidate& item) {
+                            return item.curve.numSegments() != 1;
+                        }), out.end());
                 return !out.empty();
             };
 
+        // 按完整同簇图联合选择候选，而非把另一个入口/出口的可移动成员
+        // 当作固定几何。建池只看物理与形态，所有配对在同一个约束问题中求解。
+        // 仅显式固定成员保持单元素域；掉头保留直—弧—直语义但参与联合调整。
+        // 默认选择与兼容补充后的复核共享同一4秒搜索预算，不能每次调用重置。
+        double joint_remaining_budget_ms = 4000.0;
+        const auto solve_joint_candidates = [&]() {
+            if (joint_remaining_budget_ms <= 0.0) return false;
+            const auto joint_start = std::chrono::steady_clock::now();
+            const double joint_allowance_ms = joint_remaining_budget_ms;
+            double component_deadline_ms = joint_allowance_ms;
+            final_idx = resultIndexById(results);
+            const auto joint_expired = [&]() {
+                return std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - joint_start).count() >= component_deadline_ms;
+            };
+            strict_pool_stop = joint_expired;
+            std::vector<ConnId> ids;
+            std::unordered_map<ConnId, std::size_t> index;
+            std::vector<std::vector<StrictOrdinaryCandidate>> domains;
+            std::vector<bool> movable;
+            for (const auto& conn : input.connectivities) {
+                const auto ri = final_idx.find(conn.id);
+                if (ri == final_idx.end() || !results[ri->second].curve) continue;
+                index[conn.id] = ids.size();
+                ids.push_back(conn.id);
+                domains.emplace_back();
+                const bool variable = !conn.fixed_shape &&
+                    !preserved_fixed_ids.count(conn.id);
+                movable.push_back(variable);
+                if (!variable) {
+                    StrictOrdinaryCandidate item;
+                    item.curve = *results[ri->second].curve;
+                    item.sampled = sampleStrictPairCurve(item.curve);
+                    domains.back().push_back(std::move(item));
+                }
+            }
+            GenerationState fixed_joint_state;
+            for (std::size_t i = 0; i < ids.size(); ++i)
+                if (!movable[i])
+                    fixed_joint_state.accepted_curves[ids[i]] =
+                        *results[final_idx.at(ids[i])].curve;
+            constexpr std::size_t kMaxJointCandidatesPerMember = 1536;
+            const std::size_t kMaxJointClosureMembers = ids.size();
+            // 端点、掉头家族及形态上下文与候选无关，每个成员只组装一次。
+            std::vector<CurveGenerationContext> joint_contexts;
+            for (const auto& id : ids) {
+                auto context = CurveGenerationContextBuilder().build(scene,
+                    *scene.view.connectivity(id), direction_cfg_.uturn_alignment_scope,
+                    &cluster_solver_);
+                context.profile.samples = 128;
+                context.profile.enforce_fence = !input.area.geometry.outer.empty();
+                context.profile.check_g1 = true;
+                context.profile.check_cluster = false;
+                context.profile.check_ordinary_min_segments = false;
+                context.profile.road_edge_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+                joint_contexts.push_back(std::move(context));
+            }
+            std::map<std::string,std::vector<std::size_t>> straight_contract_families;
+            for(std::size_t i=0;i<ids.size();++i)if(shared_straight_contract_ids.count(ids[i])) {
+                const auto* c=joint_contexts[i].connectivity;
+                straight_contract_families[c->entry_lane_id+":"+c->exitGroupId].push_back(i);
+            }
+            // 大闭包搜索之前先收下可独立通过整图硬审计的零冲突替代，避免
+            // 62这类已有安全解的成员被其它循环阻塞拖到整批搜索超时后一起丢弃。
+            // 仅占同一4秒预算的前10%，每条先审37项单段，再至多两条参考通道；
+            // 不提交仅减少冲突的中间态，不改变固定形态或段数必要性规则。
+            {
+                const auto local_start=std::chrono::steady_clock::now();
+                const double allowance=std::min(400.0,0.10*joint_allowance_ms);
+                const auto local_expired=[&]() {
+                    return joint_expired() || std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-local_start).count()>=allowance;
+                };
+                GenerationState state;
+                for(const auto& id:ids)state.accepted_curves[id]=*results[final_idx.at(id)].curve;
+                std::vector<std::vector<std::size_t>> neighbors(ids.size());
+                std::vector<std::pair<std::size_t,std::size_t>> pending;
+                for(const auto& pair:cluster_solver_.pairs()) {
+                    if(!index.count(pair.id_a)||!index.count(pair.id_b))continue;
+                    const auto a=index.at(pair.id_a),b=index.at(pair.id_b);
+                    neighbors[a].push_back(b);neighbors[b].push_back(a);
+                }
+                for(std::size_t i=0;i<ids.size();++i)if(movable[i]&&!joint_contexts[i].uturn_family.geometric_uturn) {
+                    std::size_t count=0;
+                    for(auto j:neighbors[i])count+=strictPairConflictByIds(ids[i],state.accepted_curves.at(ids[i]),
+                        ids[j],state.accepted_curves.at(ids[j]));
+                    if(count)pending.emplace_back(count,i);
+                }
+                std::stable_sort(pending.begin(),pending.end());
+                for(const auto& task:pending) {
+                    if(local_expired())break;
+                    const auto i=task.second;auto context=joint_contexts[i];
+                    context.profile.check_ordinary_shape=true;context.profile.check_ordinary_min_segments=true;
+                    context.profile.check_cluster=true;context.profile.allow_structural_cross=true;
+                    context.profile.cluster_endpoint_tolerance=0.15;
+                    const auto accept=[&](const BezierCurve& c) {
+                        if(c.empty()||local_expired())return false;
+                        // 先按当前冲突邻居短路，再执行公共完整审计。物理、G1、
+                        // 最少段数及完整直行族均衡均不能从参考曲线继承。
+                        for(auto j:neighbors[i])if(strictPairConflictByIds(ids[i],c,ids[j],state.accepted_curves.at(ids[j])))return false;
+                        if(ConstraintEvaluator().evaluate(c,context,state).hasHardViolation())return false;
+                        auto& cc=results[final_idx.at(ids[i])];setConnectivityCurveGeometry(cc,c);validate(cc,input,sdf);
+                        state.accepted_curves[ids[i]]=c;
+                        if(isgProfile())fprintf(stderr,"[JOINT-SAFE-MEMBER] %s segments=%d\n",ids[i].c_str(),c.numSegments());
+                        return true;
+                    };
+                    const auto& e=context.entry;const auto& x=context.exit;
+                    if(accept(OrdinaryCurveInitializer().buildPreferredSingleCubic(e.first,e.second,x.first,x.second,
+                        context.connectivity->turn_type)))continue;
+                    bool repaired=false;
+                    const auto bounds=ordinarySingleCubicHandleBounds(e.first,e.second,x.first,x.second,true,context.connectivity->turn_type);
+                    for(double f0:{.20,1./3,.50,2./3,.80,1.})for(double f1:{.20,1./3,.50,2./3,.80,1.}) {
+                        if(repaired||local_expired())continue;
+                        BezierCurve c;BezierSegment s;s.ctrl={{e.first,e.first+bounds.start_dir*std::max(bounds.start_min,f0*bounds.start_max),
+                            x.first-bounds.end_dir*std::max(bounds.end_min,f1*bounds.end_max),x.first}};c.segs={s};
+                        repaired=accept(c);
+                    }
+                    if(repaired||local_expired())continue;
+                    auto references=neighbors[i];
+                    std::stable_sort(references.begin(),references.end(),[&](std::size_t a,std::size_t b) {
+                        const auto rank=[&](std::size_t j){const auto* c=joint_contexts[j].connectivity;
+                            return c->entry_lane_id==context.connectivity->entry_lane_id ? 0 :
+                                c->exit_lane_id==context.connectivity->exit_lane_id ? 1 : 2;};
+                        return rank(a)!=rank(b) ? rank(a)<rank(b) : ids[a]<ids[b];
+                    });
+                    if(references.size()>2)references.resize(2);
+                    for(auto j:references)for(double cut:{.15,.40,.75})for(double lateral:{-1.,0.,1.})
+                        for(double alpha:{.15,.30,.50})for(double join:{.50,1.,1.5}) {
+                            if(repaired||local_expired())continue;
+                            repaired=accept(buildReferenceChannelCandidate(state.accepted_curves.at(ids[j]),
+                                e.first,e.second,x.first,x.second,cut,lateral,alpha,join));
+                        }
+                }
+            }
+            const auto joint_ordinary_shape_is_valid =
+                [&](std::size_t i, const BezierCurve& curve,
+                    const GenerationState& state) {
+                    // 端点/切向与成员上下文相同，候选不改变车道数据；复用
+                    // 已组装上下文，避免宽域每项重新查询车道及方向归一化。
+                    const auto& context = joint_contexts[i];
+                    const Connectivity* conn = context.connectivity;
+                    if (!conn || curve.empty()) return false;
+                    const auto& entry = context.entry;
+                    const auto& exit_ = context.exit;
+                    const bool uturn = context.uturn_family.geometric_uturn;
+                    const double endpoint_cosine = uturn ? 0.98 : 0.999;
+                    if ((curve.startPt() - entry.first).norm() > 1e-6 ||
+                        (curve.endPt() - exit_.first).norm() > 1e-6 ||
+                        curve.startTan().norm() < 1e-8 ||
+                        curve.endTan().norm() < 1e-8 ||
+                        entry.second.norm() < 1e-8 || exit_.second.norm() < 1e-8 ||
+                        curve.startTan().normalized().dot(
+                            entry.second.normalized()) <= endpoint_cosine ||
+                        curve.endTan().normalized().dot(
+                            exit_.second.normalized()) <= endpoint_cosine)
+                        return false;
+                    // 普通单段控制域由下方evaluateOrdinaryShape统一检查，
+                    // 不在同一候选入口重复执行相同的轴向/把手边界计算。
+                    // 精确连接和内部G1同样是候选硬约束，不能仅审两段弧形外观。
+                    for (std::size_t k = 1; k < curve.segs.size(); ++k) {
+                        const auto a = curve.segs[k - 1].evalDeriv1(1.0);
+                        const auto b = curve.segs[k].evalDeriv1(0.0);
+                        if ((curve.segs[k - 1].ctrl[3] - curve.segs[k].ctrl[0]).norm() > 1e-8 ||
+                            a.norm() < 1e-8 || b.norm() < 1e-8 ||
+                            a.normalized().dot(b.normalized()) <= (uturn ? std::cos(15.0 * DEG2RAD) : 0.999)) return false;
+                    }
+                    if (context.uturn_family.geometric_uturn)
+                        return evaluateUTurnShape(curve, context).state != ConstraintState::Violated &&
+                            evaluateUTurnCrosswalk(curve, context).state != ConstraintState::Violated;
+                    return evaluateOrdinaryShape(curve, context, state).state !=
+                        ConstraintState::Violated;
+                };
+            // 保留整个二维把手域的覆盖，不能只按离现状的代价截断前若干条：
+            // 跨端点联合支撑常落在一长一短或双长把手区域。先用1/15覆盖，
+            // 实际阻塞时补1/30；只有参与闭包的成员承担候选构造开销。
+            const auto append_coverage = [&](std::size_t i, int divisions) {
+                // 可选阶段诊断用于定位预算耗尽，日志本身不改变候选或调度。
+                const std::string profile_name = "coverage " + ids[i] + "/" + std::to_string(divisions);
+                StrictFamilyProfileScope profile_scope(profile_name.c_str());
+                const auto* conn = scene.view.connectivity(ids[i]);
+                if (!conn || isGeometricUTurnConn(*conn, input)) return false;
+                const auto entry = scene.view.entryFrame(conn->entry_lane_id);
+                const auto exit_ = scene.view.exitFrame(conn->exit_lane_id);
+                const auto bounds = ordinarySingleCubicHandleBounds(
+                    entry.first, entry.second, exit_.first, exit_.second, true, conn->turn_type);
+                // 整族初始化已扫描同一完整30×30域时复用结果；不重复900项物理审计。
+                if((divisions==15 || divisions==30) && ordered_fan_single_coverage.count(ids[i]))return false;
+                const auto before = domains[i].size();
+                std::unordered_set<std::string> keys;
+                for (const auto& item : domains[i]) keys.insert(strict_curve_key(item.curve));
+                for (int a = 1; a <= divisions && !joint_expired(); ++a)
+                    for (int b = 1; b <= divisions && !joint_expired(); ++b) {
+                        BezierCurve candidate;
+                        BezierSegment segment;
+                        segment.ctrl = {{entry.first,
+                            entry.first + bounds.start_dir * std::max(bounds.start_min,
+                                bounds.start_max * a / divisions),
+                            exit_.first - bounds.end_dir * std::max(bounds.end_min,
+                                bounds.end_max * b / divisions), exit_.first}};
+                        candidate.segs.push_back(segment);
+                        if (!keys.insert(strict_curve_key(candidate)).second ||
+                            !joint_ordinary_shape_is_valid(i, candidate, fixed_joint_state) ||
+                            curveSelfIntersectsBusiness(candidate, 0.15) ||
+                            strictCandidateHasExactPhysicalRisk(candidate)) continue;
+                        StrictOrdinaryCandidate item;
+                        item.curve = std::move(candidate);
+                        item.sampled = sampleStrictPairCurve(item.curve);
+                        item.score = 0.0;
+                        if (domains[i].size() >= kMaxJointCandidatesPerMember) return true;
+                        domains[i].push_back(std::move(item));
+                    }
+                return domains[i].size() != before;
+            };
+            std::unordered_map<std::size_t,std::size_t> reference_attempts;
+            const auto append_reference_candidates = [&](std::size_t target,
+                                                          std::size_t reference_index,
+                                                          bool allow_multi) {
+                if (!movable[target] || target == reference_index ||
+                    joint_contexts[target].uturn_family.geometric_uturn) return false;
+                const std::string profile_name = "reference " + ids[target] + "/" + ids[reference_index];
+                StrictFamilyProfileScope profile_scope(profile_name.c_str());
+                // 初始单段阶段不追加参考多段，保证二维单段覆盖优先；
+                // allow_multi 仅由有限联合单段域耗尽后的升级阶段设置。
+                if (!allow_multi && std::any_of(domains[target].begin(), domains[target].end(),
+                        [](const StrictOrdinaryCandidate& item) {
+                            return item.curve.numSegments() == 1;
+                        }))
+                    return false;
+                const auto* conn = scene.view.connectivity(ids[target]);
+                const auto* reference_conn = scene.view.connectivity(ids[reference_index]);
+                if (!conn || !reference_conn)
+                    return false;
+                // 由真实同簇约束边触发时，参考曲线可以来自不同入口/出口；
+                // 它只定义中段候选通道，目标曲线仍使用自己的端点与G1切向，
+                // 并通过目标自身的完整形态、物理和最终配对硬审计。
+                auto entry = scene.view.entryFrame(conn->entry_lane_id);
+                auto exit_ = scene.view.exitFrame(conn->exit_lane_id);
+                const double length = (exit_.first - entry.first).norm();
+                if (length < 8.0) return false;
+                const auto before = domains[target].size();
+                if (before >= kMaxJointCandidatesPerMember) return false;
+                std::unordered_set<std::string> keys;
+                for (const auto& item : domains[target]) keys.insert(strict_curve_key(item.curve));
+                // 参照池按离散索引分层抽样，避免只取代价靠前的近重复几何。
+                // target与reference不同，追加只修改target域；引用可避免复制
+                // 已缓存的宽池采样索引，且不会在追加过程中失效。
+                auto& references = domains[reference_index];
+                // 初始准入和多段升级不是同一次尝试；参考域扩展后也须允许传播新通道。
+                // 精确去重、1536域上限、轮数及统一4秒预算仍限制重复工作。
+                const std::size_t attempt_key=(target*ids.size()+reference_index)*2+(allow_multi?1:0);
+                const auto attempt=reference_attempts.find(attempt_key);
+                if(attempt!=reference_attempts.end() && attempt->second==references.size())return false;
+                reference_attempts[attempt_key]=references.size();
+
+                std::vector<std::size_t> reference_seeds;
+                if (!references.empty()) {
+                    reference_seeds = {0, references.size() / 2,
+                                       references.size() - 1};
+                    std::sort(reference_seeds.begin(), reference_seeds.end());
+                    reference_seeds.erase(std::unique(reference_seeds.begin(),
+                                                       reference_seeds.end()),
+                                          reference_seeds.end());
+                }
+                // 单段联合域已经耗尽后，先传播整条安全通道的平滑端点变形。
+                // 单路点平移可能把绕岛通道推到另一侧，遗漏与原参考兼容的形态；
+                // 该有界补充仍逐项审计，不能仅凭参考安全就继承其物理合格结论。
+                if(allow_multi) for(std::size_t seed:reference_seeds) {
+                    const auto reference_curve=references[seed].curve;
+                    for(double cut:{0.35,0.65})for(double a:{0.5,1.0,1.5})for(double b:{0.6,1.0,1.4}) {
+                        if(joint_expired())return domains[target].size()>before;
+                        if(domains[target].size()>=std::min(before+16,kMaxJointCandidatesPerMember))break;
+                        auto curve=warpReferenceChannelEndpoints(reference_curve,entry.first,entry.second,
+                            exit_.first,exit_.second,cut,a,b);
+                        if(curve.empty() || !keys.insert(strict_curve_key(curve)).second ||
+                            !joint_ordinary_shape_is_valid(target,curve,fixed_joint_state) ||
+                            curveSelfIntersectsBusiness(curve,0.15) ||
+                            strictCandidateHasExactPhysicalRisk(curve) ||
+                            parallelFanHandlesOutOfOrder(curve,reference_curve) ||
+                            strictPairHasExactConflict(curve,reference_curve))continue;
+                        StrictOrdinaryCandidate item;item.curve=std::move(curve);
+                        item.sampled=sampleStrictPairCurve(item.curve);item.score=1000.0+item.curve.arcLength()/length;
+                        domains[target].push_back(std::move(item));
+                        if(domains[target].size()>=std::min(before+16,kMaxJointCandidatesPerMember))break;
+                    }
+                    if(domains[target].size()>=std::min(before+16,kMaxJointCandidatesPerMember))break;
+                }
+                for (std::size_t seed : reference_seeds) {
+                    if (joint_expired()) break;
+                    if (references[seed].curve.numSegments() != 1 &&
+                        references[seed].curve.numSegments() != 2) continue;
+                    BezierCurve reference_curve = references[seed].curve;
+                    for (double cut : {0.20, 0.35, 0.50, 0.65, 0.80})
+                        for (double lateral : {-2.0, -1.0, -0.3, 0.0, 0.3, 1.0, 2.0}) {
+                            if (joint_expired()) return domains[target].size() > before;
+                            bool accepted = false;
+                            for (double alpha : {0.25, 0.40, 0.60}) {
+                                for (double join : {0.6, 1.0, 1.4}) {
+                                    auto curve = buildReferenceChannelCandidate(
+                                        reference_curve, entry.first, entry.second,
+                                        exit_.first, exit_.second, cut, lateral, alpha, join);
+                                    // 同一精确几何的形态/自交/物理判定不随构造参数
+                                    // 来源变化；在这些纯几何门禁前去重，失败项也不重算。
+                                    const auto key = strict_curve_key(curve);
+                                    if (!keys.insert(key).second ||
+                                        !isFinalOrdinaryShapeAcceptable(curve,
+                                            entry.first, entry.second,
+                                            exit_.first, exit_.second,
+                                            conn->turn_type) ||
+                                        curveSelfIntersectsBusiness(curve, 0.15) ||
+                                        strictCandidateHasExactPhysicalRisk(curve))
+                                        continue;
+                                    // 宽池支撑查询复用双方同密度采样及贴合索引；
+                                    // 只对找到的支撑再执行原精确配对门禁，避免
+                                    // 每个拒绝项重建采样或冲刷公共固定大小缓存。
+                                    auto sampled = sampleStrictPairCurve(curve);
+                                    auto adherence = buildAdherencePolylineIndex(curve.sample(64));
+                                    bool support = false;
+                                    for (auto& other : references) {
+                                        if (other.adherence_index.points.empty())
+                                            other.adherence_index = buildAdherencePolylineIndex(
+                                                other.curve.sample(64));
+                                        if (!sampledCurvesIntersectBusiness(sampled, other.sampled,
+                                                kStrictSameClusterEndpointTol) &&
+                                            !indexedPolylinesHaveForbiddenAdherenceForAudit(
+                                                adherence, other.adherence_index,
+                                                kStrictSameClusterEndpointTol, 1e-4) &&
+                                            !strictPairHasExactConflict(curve, other.curve)) {
+                                            support = true; break;
+                                        }
+                                    }
+                                    if (!support) continue;
+                                    StrictOrdinaryCandidate item;
+                                    item.curve = std::move(curve);
+                                    item.sampled = std::move(sampled);
+                                    item.adherence_index = std::move(adherence);
+                                    item.score = 1000.0 + item.curve.arcLength() / length;
+                                    domains[target].push_back(std::move(item));
+                                    accepted = true;
+                                    break;
+                                }
+                                if (accepted) break;
+                            }
+                            if (domains[target].size() >= std::min(
+                                    before + 48, kMaxJointCandidatesPerMember))
+                                return true;
+                        }
+                }
+                return domains[target].size() > before;
+            };
+            // 只为当前闭包创建候选域。初始单段池为空时尝试共享端点参考通道；
+            // 弧一致性发现阻塞后，还会为实际冲突边补充联动通道候选。
+            // 有限域为空只说明当前候选池未覆盖，不作全域无解判断。
+            const auto initialize_domain = [&](std::size_t i) {
+                if (!movable[i] || !domains[i].empty() || joint_expired()) return;
+                const std::string profile_name = "initialize " + ids[i];
+                StrictFamilyProfileScope profile_scope(profile_name.c_str());
+                const auto* member = scene.view.connectivity(ids[i]);
+                if (member && isGeometricUTurnConn(*member, input)) {
+                    const auto entry = scene.view.entryFrame(member->entry_lane_id);
+                    const auto exit_ = scene.view.exitFrame(member->exit_lane_id);
+                    const auto family = UTurnFamilyBuilder().build(*member, input,
+                        direction_cfg_.uturn_alignment_scope, &cluster_solver_);
+                    double entry_stagger = 0.0, exit_stagger = 0.0, stagger_step = 0.0;
+                    const double stagger = uturnSharedEndpointStagger(*member, input,
+                        cluster_solver_, direction_cfg_.uturn_alignment_scope,
+                        &stagger_step, &entry_stagger, &exit_stagger);
+                    // 纵向站位和中弧把手共同变化，端点固定并保持三段语义；
+                    // 横向偏置后的端部方向仍须通过公共G1门禁。
+                    const auto append_uturn = [&](double extra, double alpha,
+                                                  double entry_bias, double exit_bias) {
+                        double lead0 = family.lead0, lead1 = family.lead1;
+                        UTurnFamilyBuilder().enforceAlignmentStation(entry.first, entry.second,
+                            exit_.first, exit_.second, family.aligned_station, lead0, lead1);
+                        auto candidate = UTurnCurveInitializer().buildSegmented(
+                            entry.first, entry.second, exit_.first, exit_.second,
+                            lead0, lead1, alpha, stagger, extra, extra,
+                            entry_stagger, exit_stagger, entry_bias, exit_bias, stagger_step);
+                        if (!joint_ordinary_shape_is_valid(i, candidate, fixed_joint_state) ||
+                            curveSelfIntersectsBusiness(candidate, 0.15) ||
+                            strictCandidateHasExactPhysicalRisk(candidate)) return;
+                        StrictOrdinaryCandidate item;
+                        item.curve = std::move(candidate);
+                        item.sampled = sampleStrictPairCurve(item.curve);
+                        domains[i].push_back(std::move(item));
+                    };
+                    for (double extra : {0.0, 0.5, 1.0, 2.0, 4.0, 8.0})
+                        for (double alpha : {2.0 / 3.0, 0.5, 0.8, 1.0, 1.2}) {
+                            if (joint_expired()) return;
+                            append_uturn(extra, alpha, 0.0, 0.0);
+                        }
+                    // 普通曲线的单段可能穿过同端点掉头的厘米级扇出直段。
+                    // 只改变中弧把手无法移动该直段，故为真实共享端点补有限横向
+                    // 通道。构造器保持家族平齐和阶梯，公共形态/G1、物理及联合
+                    // 配对门禁逐条复核，不能通过放宽端点豁免或横移普通控制轴解围。
+                    bool shared_entry = false, shared_exit = false;
+                    for (const auto& ordinary : input.connectivities) {
+                        if (isGeometricUTurnConn(ordinary, input)) continue;
+                        shared_entry = shared_entry || ordinary.entry_lane_id == member->entry_lane_id;
+                        shared_exit = shared_exit || ordinary.exit_lane_id == member->exit_lane_id;
+                    }
+                    const std::vector<double> biases = {0.0, -0.5, 0.5, -1.0, 1.0, -2.0, 2.0};
+                    for (double entry_bias : shared_entry ? biases : std::vector<double>{0.0})
+                        for (double exit_bias : shared_exit ? biases : std::vector<double>{0.0}) {
+                            if (entry_bias == 0.0 && exit_bias == 0.0) continue;
+                            for (double alpha : {2.0 / 3.0, 0.5, 0.8, 1.0, 1.2}) {
+                                if (joint_expired()) return;
+                                append_uturn(0.0, alpha, entry_bias, exit_bias);
+                            }
+                        }
+                    const auto& current_uturn = *results[final_idx.at(ids[i])].curve;
+                    if (!strictCandidateHasExactPhysicalRisk(current_uturn) &&
+                        joint_ordinary_shape_is_valid(i, current_uturn, fixed_joint_state)) {
+                        StrictOrdinaryCandidate item;
+                        item.curve = current_uturn;
+                        item.sampled = sampleStrictPairCurve(item.curve);
+                        domains[i].insert(domains[i].begin(), std::move(item));
+                    }
+                    return;
+                }
+                const auto precomputed=ordered_fan_pools.find(ids[i]);
+                if(precomputed!=ordered_fan_pools.end()) {
+                    for(const auto& curve:precomputed->second) {
+                        const auto key=strict_curve_key(curve);
+                        // 初值与最终审计采样不同，不能把初值准入伪装成精确物理缓存命中。
+                        StrictOrdinaryCandidate item;item.curve=curve;
+                        item.sampled=sampleStrictPairCurve(curve);item.score=0;
+                        const auto chosen=ordered_fan_seeds.find(ids[i]);
+                        if(chosen!=ordered_fan_seeds.end() && key==strict_curve_key(chosen->second)) {
+                            item.reference_priority=0;item.score=-3;
+                            domains[i].insert(domains[i].begin(),std::move(item));
+                        } else domains[i].push_back(std::move(item));
+                    }
+                }
+                if(domains[i].empty() && !ordered_fan_single_coverage.count(ids[i]))
+                    build_strict_closure_pool(ids[i], domains[i],kMaxStrictPoolCandidates);
+                append_coverage(i, 15);
+                const BezierCurve& current =
+                    *results[final_idx.at(ids[i])].curve;
+                const bool has_safe_single = std::any_of(
+                    domains[i].begin(), domains[i].end(),
+                    [](const StrictOrdinaryCandidate& item) {
+                        return item.curve.numSegments() == 1;
+                    });
+                // 只有当前确有物理风险且有限单段池为空，才补少量G1路点
+                // 回退。该分支不能由同簇冲突触发；候选随后仍进入完整联合闭包。
+                if (!joint_expired() && domains[i].empty() &&
+                    strictCandidateHasExactPhysicalRisk(current)) {
+                    const auto* waypoint_conn = scene.view.connectivity(ids[i]);
+                    if (waypoint_conn) {
+                        const auto entry = scene.view.entryFrame(
+                            waypoint_conn->entry_lane_id);
+                        const auto exit_ = scene.view.exitFrame(
+                            waypoint_conn->exit_lane_id);
+                        const Vec2d chord = exit_.first - entry.first;
+                        if (chord.norm() > 8.0 && entry.second.norm() > 1e-8 &&
+                            exit_.second.norm() > 1e-8) {
+                            const Vec2d direction = chord.normalized();
+                            const Vec2d normal(-direction.y(), direction.x());
+                            const double turn_strength =
+                                effectiveOrdinaryTurnStrength(
+                                    waypoint_conn->turn_type,
+                                    std::abs(cross2d(
+                                        entry.second.normalized(), direction)));
+                            for (double station : {0.18, 0.28, 0.40, 0.60, 0.72, 0.82}) {
+                                for (double offset : {-6.0, -3.0, 3.0, 6.0}) {
+                                    if (joint_expired() ||
+                                        domains[i].size() >= 24)
+                                        break;
+                                    const Vec2d waypoint = entry.first +
+                                        station * chord + offset * normal;
+                                    const Vec2d incoming = waypoint - entry.first;
+                                    const Vec2d outgoing = exit_.first - waypoint;
+                                    Vec2d middle_tangent = incoming.normalized() +
+                                        outgoing.normalized();
+                                    if (middle_tangent.norm() < 1e-8)
+                                        middle_tangent = direction;
+                                    middle_tangent.normalize();
+                                    for (double alpha : {0.20, 0.30, 0.40}) {
+                                        BezierCurve candidate = makeCurveFromKnots(
+                                            {entry.first, waypoint, exit_.first},
+                                            {entry.second.normalized(),
+                                             middle_tangent,
+                                             exit_.second.normalized()}, alpha);
+                                        if (candidate.empty() ||
+                                            !isTwoSegmentOrdinaryWaypointShapeAcceptable(
+                                                candidate, entry.first,
+                                                entry.second, exit_.first,
+                                                exit_.second, chord.norm(),
+                                                turn_strength) ||
+                                            curveSelfIntersectsBusiness(candidate, 0.15) ||
+                                            strictCandidateHasExactPhysicalRisk(candidate) ||
+                                            !joint_ordinary_shape_is_valid(
+                                                i, candidate, fixed_joint_state))
+                                            continue;
+                                        StrictOrdinaryCandidate item;
+                                        item.curve = std::move(candidate);
+                                        item.sampled = sampleStrictPairCurve(item.curve);
+                                        item.score = 1000.0 + std::abs(offset) +
+                                            std::abs(station - 0.5) + alpha;
+                                        domains[i].push_back(std::move(item));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // 保留物理安全且形态合格的当前曲线；已有安全单段时不把
+                // 多段加入初始候选域；联合失败后的少段升级由统一成本搜索负责。
+                if (!joint_expired() && !current.empty() &&
+                    (!has_safe_single || current.numSegments() == 1) &&
+                    !curveSelfIntersectsBusiness(current, 0.15) &&
+                    !strictCandidateHasExactPhysicalRisk(current) &&
+                    joint_ordinary_shape_is_valid(i, current,
+                                                  fixed_joint_state)) {
+                    const std::string key = strict_curve_key(current);
+                    const bool duplicate = std::any_of(
+                        domains[i].begin(), domains[i].end(),
+                        [&](const StrictOrdinaryCandidate& item) {
+                            return strict_curve_key(item.curve) == key;
+                        });
+                    if (!duplicate) {
+                        StrictOrdinaryCandidate item;
+                        item.curve = current;
+                        item.sampled = sampleStrictPairCurve(item.curve);
+                        item.score = -2.0;
+                        // 保留现状用于稳定回退，但不能越过已通过物理门禁的自然
+                        // 参照。初始化阶段只在参照之后插入，保留二维覆盖的原次序；
+                        // 后续建立兼容缓存后，候选域仍只追加，不再重排索引。
+                        const auto fallback = std::find_if(domains[i].begin(), domains[i].end(),
+                            [](const StrictOrdinaryCandidate& candidate) {
+                                return candidate.reference_priority != 0;
+                            });
+                        domains[i].insert(fallback, std::move(item));
+                    }
+                }
+                // 对当前两段 waypoint 做有界纵/横向平移，保持端点和两处G1；
+                // 这让同簇闭包能联合调整已有通道，而不只在固定路点间切换。
+                if (!joint_expired() && !has_safe_single &&
+                    current.numSegments() == 2 &&
+                    domains[i].size() < kMaxJointCandidatesPerMember) {
+                    const auto* waypoint_conn = scene.view.connectivity(ids[i]);
+                    if (waypoint_conn) {
+                        const auto entry =
+                            scene.view.entryFrame(waypoint_conn->entry_lane_id);
+                        const auto exit_ =
+                            scene.view.exitFrame(waypoint_conn->exit_lane_id);
+                        const std::vector<std::pair<double, double>> offsets = {
+                            {0.0, -4.0}, {0.0, -2.0}, {0.0, -1.0},
+                            {0.0, -0.5}, {0.0, 0.5}, {0.0, 1.0},
+                            {0.0, 2.0}, {0.0, 4.0},
+                            {-4.0, 0.0}, {-2.0, 0.0},
+                            {2.0, 0.0}, {4.0, 0.0},
+                            {-2.0, -1.0}, {-2.0, 1.0},
+                            {2.0, -1.0}, {2.0, 1.0}};
+                        std::unordered_set<std::string> keys;
+                        for (const auto& item : domains[i])
+                            keys.insert(strict_curve_key(item.curve));
+                        for (const auto& offset : offsets) {
+                            if (joint_expired() ||
+                                domains[i].size() >= kMaxJointCandidatesPerMember)
+                                break;
+                            BezierCurve candidate = offsetTwoSegmentWaypoint(
+                                current, offset.first, offset.second);
+                            if (candidate.empty() ||
+                                !isFinalOrdinaryShapeAcceptable(
+                                    candidate, entry.first, entry.second,
+                                    exit_.first, exit_.second,
+                                    waypoint_conn->turn_type) ||
+                                curveSelfIntersectsBusiness(candidate, 0.15) ||
+                                strictCandidateHasExactPhysicalRisk(candidate) ||
+                                !joint_ordinary_shape_is_valid(
+                                    i, candidate, fixed_joint_state))
+                                continue;
+                            if (!keys.insert(strict_curve_key(candidate)).second)
+                                continue;
+                            StrictOrdinaryCandidate item;
+                            item.curve = std::move(candidate);
+                            item.sampled = sampleStrictPairCurve(item.curve);
+                            item.score = 10.0 + std::abs(offset.first) +
+                                std::abs(offset.second);
+                            domains[i].push_back(std::move(item));
+                        }
+                    }
+                }
+                if (domains[i].size() <= 1 && !ordered_fan_single_coverage.count(ids[i]) && !joint_expired()) {
+                    std::vector<StrictOrdinaryCandidate> wider;
+                    build_strict_closure_pool(ids[i], wider,
+                                              kMaxJointCandidatesPerMember);
+                    std::unordered_set<std::string> keys;
+                    for (const auto& item : domains[i])
+                        keys.insert(strict_curve_key(item.curve));
+                    for (auto& item : wider)
+                        if (keys.insert(strict_curve_key(item.curve)).second) {
+                            if (domains[i].size() >= kMaxJointCandidatesPerMember)
+                                break;
+                            domains[i].push_back(std::move(item));
+                        }
+                }
+                if (!domains[i].empty() || joint_expired()) return;
+                const auto* conn = scene.view.connectivity(ids[i]);
+                if (!conn) return;
+                for (std::size_t j = 0; j < ids.size() && domains[i].empty() &&
+                     !joint_expired(); ++j) {
+                    if (j == i || !movable[j]) continue;
+                    const auto* reference = scene.view.connectivity(ids[j]);
+                    if (!reference ||
+                        (conn->entry_lane_id != reference->entry_lane_id &&
+                         conn->exit_lane_id != reference->exit_lane_id)) continue;
+                    if (domains[j].empty() && !joint_expired())
+                        build_strict_closure_pool(ids[j], domains[j],
+                                                  kMaxStrictPoolCandidates);
+                    if (!domains[j].empty()) append_reference_candidates(i, j, false);
+                }
+            };
+            std::vector<std::pair<std::size_t, std::size_t>> edges;
+            for (const auto& pair : cluster_solver_.pairs()) {
+                if (!index.count(pair.id_a) || !index.count(pair.id_b)) continue;
+                const auto a = index.at(pair.id_a), b = index.at(pair.id_b);
+                if (movable[a] || movable[b]) edges.emplace_back(a, b);
+            }
+            const auto baseline = [&](std::size_t i) -> const BezierCurve& {
+                return *results[final_idx.at(ids[i])].curve;
+            };
+            std::vector<StrictOrdinaryCandidate> baseline_candidates(ids.size());
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                baseline_candidates[i].curve = baseline(i);
+                baseline_candidates[i].sampled = sampleStrictPairCurve(baseline(i));
+            }
+            // 种子来自实际物理违约和真实相交；即使没有共享入口/出口也会进入。
+            std::vector<std::vector<std::size_t>> roots;
+            for (std::size_t i = 0; i < ids.size() && !joint_expired(); ++i)
+                if (movable[i] &&
+                    ((!isGeometricUTurnConn(*scene.view.connectivity(ids[i]), input) &&
+                      baseline(i).numSegments() != 1) ||
+                     strictCandidateHasExactPhysicalRisk(baseline(i)) ||
+                     !joint_ordinary_shape_is_valid(
+                         i, baseline(i), fixed_joint_state)))
+                    roots.push_back({i});
+            for (const auto& edge : edges) {
+                if (joint_expired()) break;
+                if (strictPairConflictByIds(
+                        ids[edge.first], baseline(edge.first),
+                        ids[edge.second], baseline(edge.second)))
+                    roots.push_back({edge.first, edge.second});
+            }
+            // 实际冲突链上的成员一次建模，避免分别修复相邻冲突时反复把
+            // 对方锁在现状；与闭包外的全部约束边仍参加传播，阻塞时继续扩张。
+            std::vector<std::vector<std::size_t>> components;
+            for (auto root : roots) {
+                for (std::size_t c = 0; c < components.size();) {
+                    const bool shared = std::any_of(root.begin(), root.end(),
+                        [&](std::size_t i) {
+                            return std::find(components[c].begin(), components[c].end(), i)
+                                != components[c].end();
+                        });
+                    if (!shared) { ++c; continue; }
+                    root.insert(root.end(), components[c].begin(), components[c].end());
+                    components.erase(components.begin() + c);
+                    c = 0;
+                }
+                std::sort(root.begin(), root.end());
+                root.erase(std::unique(root.begin(), root.end()), root.end());
+                components.push_back(std::move(root));
+            }
+            roots = std::move(components);
+            std::stable_sort(roots.begin(), roots.end(),
+                [](const std::vector<std::size_t>& a, const std::vector<std::size_t>& b) {
+                    return a.size() > b.size();
+                });
+            std::unordered_set<std::size_t> refined, lead_attempts;
+            for (std::size_t root_index = 0; root_index < roots.size(); ++root_index) {
+                component_deadline_ms = joint_allowance_ms;
+                if (joint_expired()) break;
+                const auto& root = roots[root_index];
+                const double spent = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - joint_start).count();
+                // 为后续独立冲突分量保留时间，避免首个困难分量占满统一预算。
+                // 候选缓存提速仍须保留此调度，不能牺牲其它分量的修复机会。
+                component_deadline_ms = spent + (joint_allowance_ms - spent) *
+                    (root_index + 1 < roots.size() ? 0.75 : 1.0);
+                if (root.size() == 1 && baseline(root[0]).numSegments() == 1 &&
+                    !strictCandidateHasExactPhysicalRisk(baseline(root[0])) &&
+                    joint_ordinary_shape_is_valid(
+                        root[0], baseline(root[0]), fixed_joint_state))
+                    continue;
+                const bool needs_single_reduction = std::any_of(root.begin(), root.end(),
+                    [&](std::size_t i) {
+                        return movable[i] && !joint_contexts[i].uturn_family.geometric_uturn &&
+                            baseline(i).numSegments() != 1;
+                    });
+                if (root.size() == 2 && !needs_single_reduction && !strictPairConflictByIds(
+                        ids[root[0]], baseline(root[0]),
+                        ids[root[1]], baseline(root[1])))
+                    continue;
+                std::vector<unsigned char> active(ids.size(), 0);
+                for (auto i : root) if (movable[i]) active[i] = 1;
+                for (auto i : root) if (movable[i]) initialize_domain(i);
+                bool initial_domain_empty = false;
+                for (std::size_t i = 0; i < ids.size(); ++i)
+                    if (active[i] && domains[i].empty()) initial_domain_empty = true;
+                if (initial_domain_empty || joint_expired()) {
+                    if (isgProfile()) {
+                        fprintf(stderr, "[JOINT] initial empty root=");
+                        for (auto i : root) fprintf(stderr, "%s:%zu,", ids[i].c_str(), domains[i].size());
+                        fprintf(stderr, "\n");
+                    }
+                    continue;
+                }
+                JointSearchResult solved;
+                std::vector<std::pair<std::size_t, std::size_t>> affected;
+                // 域只追加而不重排时，候选兼容关系跨细化轮次保持有效。
+                // 新活动变量替换外部基线后清空缓存，避免将旧索引0误当作新候选0。
+                // 候选索引连续，按边/行惰性扩容比每次配对哈希更便宜；只为
+                // 实际访问的行分配空间，追加候选不会改变已有单元的含义。
+                std::vector<std::vector<std::vector<unsigned char>>> compatibility_memo(
+                    ids.size() * ids.size());
+                const auto forbidden = [&](std::size_t a, std::size_t ai,
+                                           std::size_t b, std::size_t bi) {
+                    auto& table = compatibility_memo[a * ids.size() + b];
+                    if (table.size() <= ai) table.resize(ai + 1);
+                    auto& row = table[ai];
+                    if (row.size() <= bi) row.resize(bi + 1, 0);
+                    if (row[bi]) return row[bi] == 2;
+                    auto& ca = active[a] ? domains[a][ai] : baseline_candidates[a];
+                    auto& cb = active[b] ? domains[b][bi] : baseline_candidates[b];
+                    if (ca.adherence_index.points.empty())
+                        ca.adherence_index = buildAdherencePolylineIndex(ca.curve.sample(64));
+                    if (cb.adherence_index.points.empty())
+                        cb.adherence_index = buildAdherencePolylineIndex(cb.curve.sample(64));
+                    const bool structural = cluster_solver_.exemptionOf(ids[a], ids[b]) ==
+                        CrossExemption::StructuralCross;
+                    const auto* conn_a=joint_contexts[a].connectivity;
+                    const auto* conn_b=joint_contexts[b].connectivity;
+                    const bool straight_contract=shared_straight_contract_ids.count(ids[a]) &&
+                        shared_straight_contract_ids.count(ids[b]) && conn_a->entry_lane_id==conn_b->entry_lane_id &&
+                        conn_a->exitGroupId==conn_b->exitGroupId;
+                    const bool conflict = (straight_contract &&
+                        (!straightFamilyEntryPairCompatible(ca.curve,cb.curve) ||
+                         straightFamilyControlChainsCross(ca.curve,cb.curve))) ||
+                        parallelFanHandlesOutOfOrder(ca.curve,cb.curve) || (!structural &&
+                        sampledCurvesIntersectBusiness(ca.sampled, cb.sampled,
+                            kStrictSameClusterEndpointTol)) ||
+                        indexedPolylinesHaveForbiddenAdherenceForAudit(
+                            ca.adherence_index, cb.adherence_index,
+                            kStrictSameClusterEndpointTol, 1e-4);
+                    row[bi] = conflict ? 2 : 1;
+                    return conflict;
+                };
+                // 只把传播实际报告的空域成员和阻塞成员升级为变量；约束邻居仅作
+                // 参考通道来源，不预先占用闭包名额。否则按边顺序扩到12项时，
+                // 下一轮真正被清空的跨端点成员仍会被错误地固定在现状。
+                // 闭包按删值来源扩张到实际相关成员，每域最多1536项；
+                // 成员数、候选数、节点数和统一时限共同约束搜索开销。
+                for (std::size_t round = 0; round < ids.size() * 2; ++round) {
+                    if (joint_expired()) break;
+                    affected.clear();
+                    for (const auto& edge : edges)
+                        if (active[edge.first] || active[edge.second]) affected.push_back(edge);
+                    std::vector<std::size_t> sizes(ids.size(), 1);
+                    for (std::size_t i = 0; i < ids.size(); ++i)
+                        if (active[i]) sizes[i] = domains[i].size();
+                    std::vector<std::vector<std::size_t>> costs(ids.size(), {0});
+                    for (std::size_t i = 0; i < ids.size(); ++i) {
+                        if (!active[i]) continue;
+                        costs[i].clear();
+                        const bool uturn = joint_contexts[i].uturn_family.geometric_uturn;
+                        for (const auto& item : domains[i])
+                            costs[i].push_back(uturn ? 0 : item.curve.numSegments() - 1);
+                    }
+                    solved = searchJointCandidatesByCost(sizes, affected, forbidden,
+                        costs, 5000, std::max(0.0, component_deadline_ms -
+                            std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - joint_start).count()),
+                        [&](const std::vector<std::size_t>& selected) {
+                            // 三条及以上的局部均衡必须在完整组合上验收，不能等提交
+                            // 才拒绝第一组配对可行解；同一成本层继续找其它共同模板。
+                            for(const auto& family:straight_contract_families) {
+                                bool touches=false;std::vector<BezierCurve> plan;
+                                for(auto i:family.second) {
+                                    touches=touches||active[i];
+                                    plan.push_back(active[i] ? domains[i][selected[i]].curve : baseline(i));
+                                }
+                                if(touches && !straightFamilyEntrySpreadBalanced(plan))return false;
+                            }
+                            return true;
+                        });
+                    if (isgProfile()) fprintf(stderr,
+                        "[JOINT] round=%zu status=%d checks=%zu empty=%s blocker=%s elapsed=%.1fms\n",
+                        round, int(solved.status), solved.checks,
+                        solved.empty_variable < ids.size() ? ids[solved.empty_variable].c_str() : "-",
+                        solved.blocking_variable < ids.size() ? ids[solved.blocking_variable].c_str() : "-",
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - joint_start).count());
+                    if (solved.status != JointSearchStatus::CandidateDomainExhausted ||
+                        solved.empty_variable >= ids.size()) break;
+                    const auto a = solved.empty_variable, b = solved.blocking_variable;
+                    bool changed = false;
+                    std::size_t active_count = static_cast<std::size_t>(
+                        std::count(active.begin(), active.end(),
+                                   static_cast<unsigned char>(1)));
+                    auto causal_seeds = solved.conflict_variables;
+                    causal_seeds.push_back(a);
+                    causal_seeds.push_back(b);
+                    for (auto seed : causal_seeds) {
+                        if (seed >= ids.size()) continue;
+                        if (movable[seed] && !active[seed] &&
+                            active_count < kMaxJointClosureMembers) {
+                            initialize_domain(seed);
+                            // 外部成员没有合格候选时，仍以其现状参加所有配对，
+                            // 不能把空域直接并入闭包而阻断其它成员的安全修复。
+                            // 其自身物理/形态问题留给独立种子和最终硬审计报告；
+                            // 这里既不接受违规候选，也不豁免任何同簇约束边。
+                            if (domains[seed].empty()) continue;
+                            active[seed] = 1;
+                            // 只有与新变量相邻的索引0从基线变成候选；其它边的
+                            // 几何没有变化，保留已计算的兼容关系。
+                            for (std::size_t j = 0; j < ids.size(); ++j) {
+                                compatibility_memo[seed * ids.size() + j].clear();
+                                compatibility_memo[j * ids.size() + seed].clear();
+                            }
+                            ++active_count;
+                            changed = true;
+                        }
+                        if (movable[seed] && active[seed])
+                            initialize_domain(seed);
+                    }
+                    std::vector<std::pair<std::size_t, std::size_t>> direct_edges;
+                    for (const auto& edge : edges) {
+                        if (joint_expired()) break;
+                        const bool touches_wipe =
+                            edge.first == a || edge.first == b ||
+                            edge.second == a || edge.second == b;
+                        if (!touches_wipe) continue;
+                        direct_edges.push_back(edge);
+                    }
+                    std::sort(direct_edges.begin(), direct_edges.end(),
+                        [&](const std::pair<std::size_t, std::size_t>& lhs,
+                            const std::pair<std::size_t, std::size_t>& rhs) {
+                            // 空域/阻塞成员相连的实际失败边先处理，不能被按ID排在前面的无关参考占用两档名额。
+                            const auto actual=[&](const std::pair<std::size_t,std::size_t>& edge) {
+                                return (edge.first==a && edge.second==b)||(edge.first==b && edge.second==a);
+                            };
+                            if(actual(lhs)!=actual(rhs))return actual(lhs);
+                             // 共享真实入口的通道先于只共享退出或同组的参考。
+                             // 空域成员常需沿另一出口的既有入口通道绕过障碍；
+                             // 按ID取两个同出口参考会反复漏掉20→35这类必要传播。
+                             const auto common_endpoint=[&](const std::pair<std::size_t,std::size_t>& edge) {
+                                 const auto* x=joint_contexts[edge.first].connectivity;
+                                 const auto* y=joint_contexts[edge.second].connectivity;
+                                 return x->entry_lane_id==y->entry_lane_id ? 0 :
+                                     x->exit_lane_id==y->exit_lane_id ? 1 : 2;
+                             };
+                             if(common_endpoint(lhs)!=common_endpoint(rhs))return common_endpoint(lhs)<common_endpoint(rhs);
+                            return std::tie(ids[lhs.first], ids[lhs.second]) <
+                                   std::tie(ids[rhs.first], ids[rhs.second]);
+                        });
+                    std::unordered_map<std::size_t, std::size_t> reference_counts;
+                    for (const auto& edge : direct_edges) {
+                        for (const auto& direction : {
+                                std::make_pair(edge.first, edge.second),
+                                std::make_pair(edge.second, edge.first)}) {
+                            const auto target = direction.first;
+                            const auto reference = direction.second;
+                            if (joint_expired()) break;
+                            if (!active[target] || !movable[target] ||
+                                reference_counts[target] >= 2)
+                                continue;
+                            if (movable[reference] && domains[reference].empty())
+                                initialize_domain(reference);
+                            if (!domains[reference].empty()) {
+                                changed = append_reference_candidates(
+                                    target, reference, false) || changed;
+                                ++reference_counts[target];
+                            }
+                        }
+                    }
+                    // 先补真实约束来源，再扩宽二维单段覆盖；不按近现状代价
+                    // 填满候选名额，保证远端的保序把手组合可以参与联动。
+                    // 弧一致性清空的成员不一定是缺少几何支撑的源头：
+                    // 当清空链两端已细化，继续细化同一闭包内尚未覆盖的成员。
+                    std::vector<std::size_t> refine_seeds = {a, b};
+                    if (refined.count(a) && refined.count(b))
+                        for (std::size_t i = 0; i < ids.size(); ++i)
+                            if (active[i] && !refined.count(i)) refine_seeds.push_back(i);
+                    for (auto seed : refine_seeds) {
+                        if (seed >= ids.size() || !movable[seed] || !active[seed] ||
+                            !refined.insert(seed).second || joint_expired())
+                            continue;
+                        changed = append_coverage(seed, 30) || changed;
+                    }
+                    // 实际阻塞边两端已经细化后，立即允许补充少段候选，不能
+                    // 等整个闭包所有无关成员都停止扩域才轮到真正缺失的通道。
+                    // 候选补入不等于采用：下一轮仍从全单段成本层开始联合证明。
+                    if(a<ids.size() && b<ids.size() && active[a] && active[b] &&
+                        refined.count(a) && refined.count(b) && !joint_expired()) {
+                        changed=append_reference_candidates(a,b,true)||changed;
+                        if(!joint_expired())changed=append_reference_candidates(b,a,true)||changed;
+                    }
+                    // 直接阻塞边未补出新通道时，再检查其余有限参考来源。
+                    // 不把有限域耗尽当作几何全域无解，也不跳过最少段数成本层。
+                    if (!changed && !joint_expired()) {
+                        std::unordered_map<std::size_t, std::size_t> multi_references;
+                        // 实际空域/阻塞成员优先补通道，命中后立即回到完整联合
+                        // 求解。否则不相关成员的宽池可能先耗尽分量预算，连真正
+                        // 缺支撑的65都没轮到。未补出候选时仍遍历其余成员，不删
+                        // 参考边或放宽配对约束，段数成本层仍从最低成本开始。
+                        const auto append_multi_for = [&](bool blockers_only) {
+                            const auto& ordered_edges=blockers_only ? direct_edges : affected;
+                            for (const auto& edge : ordered_edges)
+                                for (const auto& direction : {
+                                        std::make_pair(edge.first, edge.second),
+                                        std::make_pair(edge.second, edge.first)}) {
+                                    const auto target = direction.first, reference = direction.second;
+                                    if (joint_expired()) return;
+                                    const bool blocker = target == a || target == b;
+                                    if (blocker != blockers_only || !active[target] || !movable[target] ||
+                                        domains[reference].empty() || multi_references[target] >= 2)
+                                        continue;
+                                    changed = append_reference_candidates(target, reference, true) || changed;
+                                    ++multi_references[target];
+                                }
+                        };
+                        append_multi_for(true);
+                        if (!changed) append_multi_for(false);
+                    }
+                    if (!changed && !joint_expired())
+                        for (std::size_t i = 0; i < ids.size() && !joint_expired(); ++i) {
+                            if (!active[i] || !movable[i] ||
+                                joint_contexts[i].uturn_family.geometric_uturn ||
+                                !lead_attempts.insert(i).second) continue;
+                            const auto& context = joint_contexts[i];
+                            const auto bounds = ordinarySingleCubicHandleBounds(
+                                context.entry.first, context.entry.second,
+                                context.exit.first, context.exit.second, true, context.connectivity->turn_type);
+                            for (double lead0 : {0.05, 0.20, 0.40, 0.60})
+                                for (double lead1 : {0.05, 0.20, 0.40, 0.60})
+                                    for (double alpha : {0.50, 2.0 / 3.0, 0.80}) {
+                                        if (joint_expired()) break;
+                                        auto candidate = buildOrdinaryLeadArcLeadCandidate(
+                                            context.entry.first, context.entry.second,
+                                            context.exit.first, context.exit.second,
+                                            std::max(0.05, lead0 * bounds.start_max),
+                                            std::max(0.05, lead1 * bounds.end_max), alpha, alpha);
+                                        if (candidate.empty() ||
+                                            !joint_ordinary_shape_is_valid(i, candidate, fixed_joint_state) ||
+                                            curveSelfIntersectsBusiness(candidate, 0.15) ||
+                                            strictCandidateHasExactPhysicalRisk(candidate)) continue;
+                                        StrictOrdinaryCandidate item;
+                                        item.curve = std::move(candidate);
+                                        item.sampled = sampleStrictPairCurve(item.curve);
+                                        if (domains[i].size() >= kMaxJointCandidatesPerMember) break;
+                                        domains[i].push_back(std::move(item));
+                                        changed = true;
+                                    }
+                        }
+                    if (!changed) break;
+                }
+                if (joint_expired() && solved.status != JointSearchStatus::Solved)
+                    solved.status = JointSearchStatus::BudgetExhausted;
+                if (isgProfile()) {
+                    fprintf(stderr, "[JOINT] root=%s status=%d nodes=%zu checks=%zu empty=%s blocker=%s active=",
+                        ids[root.front()].c_str(), int(solved.status), solved.nodes, solved.checks,
+                        solved.empty_variable < ids.size() ? ids[solved.empty_variable].c_str() : "-",
+                        solved.blocking_variable < ids.size() ? ids[solved.blocking_variable].c_str() : "-");
+                    for (std::size_t i = 0; i < ids.size(); ++i)
+                        if (active[i]) fprintf(stderr, "%s:%zu,", ids[i].c_str(), domains[i].size());
+                    fprintf(stderr, "\n");
+                }
+                if (solved.status != JointSearchStatus::Solved) continue;
+                if (isgProfile()) {
+                    fprintf(stderr, "[JOINT] selected cost=%zu", solved.selected_cost);
+                    for (std::size_t i = 0; i < ids.size(); ++i)
+                        if (active[i]) fprintf(stderr, " %s=%zu/%d", ids[i].c_str(),
+                            solved.selected[i], domains[i][solved.selected[i]].curve.numSegments());
+                    fprintf(stderr, "\n");
+                }
+                const std::string profile_name = "joint audit " + ids[root.front()];
+                StrictFamilyProfileScope profile_scope(profile_name.c_str());
+                std::vector<CurvePatchEntry> patch;
+                bool clean = true;
+                GenerationState selected_state;
+                for (std::size_t i = 0; i < ids.size(); ++i)
+                    selected_state.accepted_curves[ids[i]] = active[i]
+                        ? domains[i][solved.selected[i]].curve : baseline(i);
+                for (std::size_t i = 0; i < ids.size(); ++i) {
+                    if (!active[i]) continue;
+                    const auto& curve = domains[i][solved.selected[i]].curve;
+                    const bool physical_reject=strictCandidateHasExactPhysicalRisk(curve);
+                    const bool shape_reject=!joint_ordinary_shape_is_valid(i,curve,selected_state);
+                    if (physical_reject || shape_reject) {
+                        if(isgProfile()) fprintf(stderr,"[JOINT-COMMIT-REJECT] %s preliminary physical=%d shape=%d\n",ids[i].c_str(),physical_reject,shape_reject);
+                        clean = false;
+                        break;
+                    }
+                    patch.push_back(CurvePatchEntry{ids[i], curve});
+                }
+                // 提交前独立调用公共物理/形态审计及原始配对审计；不复用搜索
+                // 的兼容缓存，防止候选域变化或预采样实现差异污染最终结果。
+                for (std::size_t i = 0; i < ids.size() && clean; ++i) {
+                    if (!active[i]) continue;
+                    auto context = joint_contexts[i];
+                    context.profile.check_ordinary_shape = !context.uturn_family.geometric_uturn;
+                    context.profile.check_uturn_shape = context.uturn_family.geometric_uturn;
+                    context.profile.check_crosswalk = context.uturn_family.geometric_uturn;
+                    context.profile.check_ordinary_min_segments = true;
+                    const auto independent_report=ConstraintEvaluator().evaluate(selected_state.accepted_curves.at(ids[i]),context,selected_state);
+                    if(independent_report.hasHardViolation()) {
+                        clean=false;
+                        if(isgProfile())for(const auto& result:independent_report.results)
+                            if(result.severity==ConstraintSeverity::Hard && result.state==ConstraintState::Violated)
+                                fprintf(stderr,"[JOINT-COMMIT-REJECT] %s %s %.9f %s\n",ids[i].c_str(),result.id.c_str(),result.violation,result.reason.c_str());
+                    }
+                }
+                for (const auto& edge : affected)
+                    if (strictPairConflictByIds(ids[edge.first],
+                            selected_state.accepted_curves.at(ids[edge.first]),
+                            ids[edge.second], selected_state.accepted_curves.at(ids[edge.second]))) {
+                        clean = false;
+                        if(isgProfile())fprintf(stderr,"[JOINT-COMMIT-REJECT] pair %s|%s exact\n",ids[edge.first].c_str(),ids[edge.second].c_str());
+                    }
+                if (clean) AtomicCurvePatch().apply(patch, results,
+                    [&](ConnectivityCurve& result, const BezierCurve& curve) {
+                        setConnectivityCurveGeometry(result, curve);
+                        validate(result, input, sdf);
+                    });
+                if (clean)
+                    for (std::size_t i = 0; i < ids.size(); ++i)
+                        if (active[i]) baseline_candidates[i] = domains[i][solved.selected[i]];
+            }
+            if (isgProfile()) fprintf(stderr, "[JOINT] total %.3fms\n",
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - joint_start).count());
+            strict_pool_stop = std::function<bool()>();
+            joint_remaining_budget_ms = std::max(0.0, joint_remaining_budget_ms -
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - joint_start).count());
+            // 整图已满足硬约束时，直接结束收口，不再进入按入口/出口逐族
+            // 搜索。只有真实残余问题才需要旧通道构造器补充初始几何。
+            GenerationState final_joint_state;
+            for (std::size_t i = 0; i < ids.size(); ++i)
+                final_joint_state.accepted_curves[ids[i]] = baseline(i);
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                if (!movable[i]) continue;
+                auto context = joint_contexts[i];
+                context.profile.check_ordinary_shape = !context.uturn_family.geometric_uturn;
+                context.profile.check_uturn_shape = context.uturn_family.geometric_uturn;
+                context.profile.check_crosswalk = context.uturn_family.geometric_uturn;
+                context.profile.check_ordinary_min_segments = true;
+                if (ConstraintEvaluator().evaluate(baseline(i), context,
+                        final_joint_state).hasHardViolation()) return false;
+            }
+            for (const auto& edge : edges)
+                if (strictPairConflictByIds(ids[edge.first], baseline(edge.first),
+                        ids[edge.second], baseline(edge.second))) return false;
+            return true;
+        };
+
+        // 联合求解是默认最终选择器。已通过整图审计时，避免旧的逐族修复
+        // 重复建池、重搜并改写联合结果；残余问题才进入兼容补充路径。
+        const bool jointly_clean = solve_joint_candidates();
+        if (!jointly_clean && joint_remaining_budget_ms > 0.0 &&
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count()<11000.0) {
+        const auto compatibility_start = std::chrono::steady_clock::now();
+        // 兼容构造仅补充几何，限制为1秒并为最终联合复验保留时间。
+        // 已有生成阶段耗尽交互预算时不再重复旧的逐族搜索。
+        const auto compatibility_expired = [&]() {
+            const auto now = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(now - compatibility_start).count() >= 1000.0 ||
+                std::chrono::duration<double, std::milli>(now - t0).count() >= 11000.0;
+        };
+        strict_pool_stop = compatibility_expired;
         const auto strict_family_affected_by =
             [&](const std::vector<ConnId>& family,
                 const std::unordered_set<ConnId>& changed_ids) {
@@ -10603,10 +12226,12 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         std::unordered_set<std::string> strict_escalated_families;
         bool family_pass_changed = false;
         for (int family_pass = 0; family_pass < 3; ++family_pass) {
+            if (compatibility_expired()) break;
             family_pass_changed = false;
             std::unordered_set<ConnId> strict_changed_this_pass;
             std::unordered_set<std::string> strict_failed_this_pass;
             for (const auto& family_item : endpoint_families) {
+            if (compatibility_expired()) break;
             std::vector<ConnId> family = family_item.second;
             if (family_pass > 0 &&
                 !strict_failed_last_pass.count(family_item.first) &&
@@ -10648,10 +12273,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     continue;
                 const Connectivity* member_conn =
                     scene.view.connectivity(family[i]);
-                // Boundary 重搜可能先用 waypoint 消除当前兄弟交叉，但普通
-                // 转向仍应回到共享族的单段联合求解。近直行的两段 waypoint
-                // 是有意保留的 RoadEdge 方案（如 110003285 的 64/65），
-                // 因此只有明确偏转的普通连接触发该恢复门禁。
+                // 普通曲线优先回到共享族单段联合求解；已有多段曲线只在
+                // 当前仍有物理风险时保留为物理避让候选。
                 if (member_conn &&
                     results[ia->second].curve->numSegments() != 1) {
                     const auto member_entry = scene.view.entryFrame(
@@ -10660,7 +12283,17 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         member_conn->exit_lane_id);
                     const Vec2d member_chord =
                         member_exit.first - member_entry.first;
-                    if (member_chord.norm() > 1e-8 &&
+                    // 临时允许穿岛后，物理合法的旧两段也可能明显绕长；
+                    // 共同模板仍应尝试收紧，不能只凭“无交叉”保留多余弯折。
+                    if (member_conn->turn_type == ConnTurnType::Straight &&
+                        member_chord.norm() > 1e-8 &&
+                        results[ia->second].curve->arcLength() /
+                            member_chord.norm() > 1.01)
+                        needs_restore = true;
+                    // 声明直行的安全两段属于合法最简回退，不因弦偏角重复重搜。
+                    if ((member_conn->turn_type != ConnTurnType::Straight ||
+                         results[ia->second].curve->numSegments() > 2) &&
+                        member_chord.norm() > 1e-8 &&
                         member_entry.second.norm() > 1e-8 &&
                         std::abs(cross2d(
                             member_entry.second.normalized(),
@@ -10724,6 +12357,175 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             if (!needs_restore)
                 continue;
 
+            // 同向直行先按共同模板联合求解。参考把手/路点可带动整个族，
+            // 不把一条当前安全的参考线永久固定，也不因单段池为空提前退出。
+            // 搜索只有固定数量的模板，最终仍逐条验收物理与形态、逐对验收
+            // 簇内外关系；共同断面的左右序额外防止不同参数位置互穿。
+            const auto try_straight_family_template = [&]() {
+                if (family.size() > 8 || family_item.first.find("entry:") != 0)
+                    return false;
+                std::vector<StraightFamilyFrame> frames;
+                Vec2d center_start = Vec2d::Zero(), center_end = Vec2d::Zero();
+                std::unordered_map<ConnId, std::size_t> indices;
+                for (const auto& id : family) {
+                    const Connectivity* conn = scene.view.connectivity(id);
+                    if (!conn || conn->turn_type != ConnTurnType::Straight)
+                        return false;
+                    const auto entry = scene.view.entryFrame(conn->entry_lane_id);
+                    const auto exit_ = scene.view.exitFrame(conn->exit_lane_id);
+                    if (entry.second.norm() < 1e-8 || exit_.second.norm() < 1e-8 ||
+                        (exit_.first - entry.first).norm() < 15.0)
+                        return false;
+                    StraightFamilyFrame frame{entry.first, entry.second.normalized(),
+                        exit_.first, exit_.second.normalized()};
+                    if (!frames.empty() &&
+                        ((frame.start - frames[0].start).norm() > 1e-4 ||
+                         frame.start_tangent.dot(frames[0].start_tangent) < 0.995 ||
+                         frame.end_tangent.dot(frames[0].end_tangent) < 0.995))
+                        return false;
+                    indices.emplace(id, frames.size());
+                    center_start += frame.start;
+                    center_end += frame.end;
+                    frames.push_back(frame);
+                }
+                const Vec2d forward = center_end - center_start;
+                const double length = forward.norm() / frames.size();
+                const auto clean_pair = [&](const BezierCurve& a, const BezierCurve& b) {
+                    // 与严格族最终业务审计一致，交叉及真实重合均拒绝；共享
+                    // 入口的有序扇出会自然近邻，不能把0.18米近邻当成重合。
+                    return !strictPairHasExactConflict(a, b) &&
+                        !curvesHaveForbiddenAdherenceForAudit(a, b, 0.15, 1e-4);
+                };
+                const auto physical = [&](const BezierCurve& curve, std::size_t i) {
+                    const auto& f = frames[i];
+                    return isFinalOrdinaryShapeAcceptable(curve, f.start,
+                               f.start_tangent, f.end, f.end_tangent) &&
+                        curve.maxCurvature(kOrdinaryStraightCurvatureSamples) <= kOrdinaryStraightMaxCurvature &&
+                        !curveSelfIntersectsBusiness(curve, 0.15) &&
+                        !strictCandidateHasExactPhysicalRisk(curve);
+                };
+                const auto internal_clean = [&](const std::vector<BezierCurve>& plan) {
+                    if (!straightFamilyCrossSectionsOrdered(plan, forward))
+                        return false;
+                    for (std::size_t i = 0; i < plan.size(); ++i)
+                        for (std::size_t j = i + 1; j < plan.size(); ++j)
+                            if (!clean_pair(plan[i], plan[j]))
+                                return false;
+                    return true;
+                };
+                const auto external_clean = [&](const std::vector<BezierCurve>& plan,
+                                                 int only_member = -1) {
+                    for (const auto& pair : cluster_solver_.pairs()) {
+                        const auto a = indices.find(pair.id_a), b = indices.find(pair.id_b);
+                        if ((a == indices.end()) == (b == indices.end()))
+                            continue;
+                        const std::size_t i = a != indices.end() ? a->second : b->second;
+                        if (only_member >= 0 && i != static_cast<std::size_t>(only_member))
+                            continue;
+                        const ConnId& other = a != indices.end() ? pair.id_b : pair.id_a;
+                        const auto ri = final_idx.find(other);
+                        if (ri == final_idx.end() || !results[ri->second].curve)
+                            return false;
+                        const auto& sibling = *results[ri->second].curve;
+                        if (curvesHaveForbiddenAdherenceForAudit(plan[i], sibling, 0.15, 1e-4) ||
+                            (pair.exempt != CrossExemption::StructuralCross &&
+                             strictPairConflictByIds(
+                                 family[i], plan[i], other, sibling)))
+                            return false;
+                    }
+                    return true;
+                };
+                const auto commit = [&](const std::vector<BezierCurve>& plan) {
+                    std::vector<CurvePatchEntry> patch;
+                    for (std::size_t i = 0; i < plan.size(); ++i)
+                        patch.push_back(CurvePatchEntry{family[i], plan[i]});
+                    AtomicCurvePatch().apply(patch, results,
+                        [&](ConnectivityCurve& result, const BezierCurve& candidate) {
+                            setConnectivityCurveGeometry(result, candidate);
+                            validate(result, input, sdf);
+                        });
+                    final_idx = resultIndexById(results);
+                    for (const auto& id : family)
+                        strict_changed_this_pass.insert(id);
+                    family_pass_changed = true;
+                    if (isgDebugPairRepair())
+                        fprintf(stderr, "[STRAIGHT-TEMPLATE] %s committed members=%zu\n",
+                                family_item.first.c_str(), family.size());
+                    return true;
+                };
+                std::vector<std::vector<BezierCurve>> singles(frames.size());
+                // 全族共同把手的单段组合优先，避免明明一段可行仍进入路点搜索。
+                for (double a : {0.06, 0.08, 0.10, 0.12})
+                    for (double b : {0.68, 0.85, 0.90, 0.95}) {
+                        std::vector<BezierCurve> plan;
+                        for (std::size_t i = 0; i < frames.size(); ++i) {
+                            const auto& f = frames[i];
+                            BezierSegment segment;
+                            segment.ctrl = {{f.start, f.start + a * length * f.start_tangent,
+                                f.end - b * length * f.end_tangent, f.end}};
+                            BezierCurve curve;
+                            curve.segs.push_back(segment);
+                            if (!physical(curve, i))
+                                break;
+                            plan.push_back(std::move(curve));
+                        }
+                        if (plan.size() == frames.size() && internal_clean(plan) &&
+                            external_clean(plan))
+                            return commit(plan);
+                    }
+                // 单段候选围绕共同把手，而非各条已变形的当前把手；物理结果
+                // 缓存后供所有路点模板复用，每成员最多17条，避免重复搜索。
+                for (std::size_t i = 0; i < frames.size(); ++i) {
+                    const auto& f = frames[i];
+                    const auto& current = *results[final_idx.at(family[i])].curve;
+                    if (current.numSegments() == 1 && physical(current, i))
+                        singles[i].push_back(current);
+                    for (double a : {0.06, 0.08, 0.10, 0.12})
+                        for (double b : {0.68, 0.85, 0.90, 0.95}) {
+                            BezierSegment segment;
+                            segment.ctrl = {{f.start, f.start + a * length * f.start_tangent,
+                                f.end - b * length * f.end_tangent, f.end}};
+                            BezierCurve curve;
+                            curve.segs.push_back(segment);
+                            if (physical(curve, i))
+                                singles[i].push_back(std::move(curve));
+                        }
+                }
+                // 共同路点只增加一个中间断面，展开比例控制全族均匀分布。
+                // 固定144个模板上限，禁止按成员数做无界笛卡尔积枚举。
+                for (double station : {0.24, 0.28, 0.32, 0.36})
+                    for (double offset : {2.0, 2.5, 3.0, 3.5, 4.0, 5.0})
+                        for (double spread : {0.16, 0.24, 0.32})
+                            for (double alpha : {0.18, 0.24}) {
+                                auto plan = buildStraightFamilyWaypointTemplate(
+                                    frames, station, offset, spread, alpha);
+                                if (plan.size() != frames.size())
+                                    return false;
+                                bool safe = true;
+                                for (std::size_t i = 0; i < plan.size() && safe; ++i)
+                                    safe = physical(plan[i], i);
+                                if (!safe || !internal_clean(plan))
+                                    continue;
+                                // 能保持整簇次序的成员优先收回单段。其它成员
+                                // 继续共用路点模板，随后统一检查全部外部邻居。
+                                for (std::size_t i = 0; i < plan.size(); ++i) {
+                                    const BezierCurve previous = plan[i];
+                                    for (const auto& single : singles[i]) {
+                                        plan[i] = single;
+                                        if (internal_clean(plan) &&
+                                            external_clean(plan, static_cast<int>(i)))
+                                            break;
+                                        plan[i] = previous;
+                                    }
+                                }
+                                if (external_clean(plan))
+                                    return commit(plan);
+                            }
+                return false;
+            };
+            if (try_straight_family_template())
+                continue;
+
             // 只把当前确有冲突的成员纳入变量集合。族内其它成员保持当前
             // 几何，随后通过 external_issues 作为固定外部曲线参与验收；
             // 这样 41|40 不会被同出口但当前已安全的 7 拖成无解，30|29、
@@ -10763,7 +12565,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     !ordinarySingleCubicControlsValid(
                         *results[ia->second].curve, member_entry.first,
                         member_entry.second, member_exit.first,
-                        member_exit.second, 1e-5, true))
+                        member_exit.second, 1e-5, true, member_conn->turn_type))
                     active_members.insert(family[i]);
                 for (std::size_t j = i + 1; j < family.size(); ++j) {
                     if (!strict_family_pair_required(family[i], family[j]))
@@ -10830,13 +12632,13 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     ? entry.second.normalized() : chord.normalized();
                 const Vec2d t1 = exit_.second.norm() > 1e-8
                     ? exit_.second.normalized() : chord.normalized();
-                const double turn_strength = std::abs(
-                    cross2d(t0, chord.normalized()));
-                // 方向交点只作为候选排序参考。严格 Boundary 链可能要求
-                // 物理安全的单段曲线沿端点切向轴越过该参考点；控制点仍不得
-                // 横向偏移，且全局长度/曲率/单拱形态门禁不变。
+                // 显式左右转使用转向形态门禁，避免近弦入口被错判为直行。
+                const double turn_strength = effectiveOrdinaryTurnStrength(
+                    conn->turn_type, std::abs(cross2d(t0, chord.normalized())));
+                // 中间控制点沿两端切向轴分布；显式直行使用弦长联合预算，
+                // 其它类型有前向交点时还受交点上限约束。长度、曲率和形态门禁不变。
                 const auto bounds = ordinarySingleCubicHandleBounds(
-                    entry.first, t0, exit_.first, t1, false);
+                    entry.first, t0, exit_.first, t1, true, conn->turn_type);
                 const BezierCurve& current = *results[ri->second].curve;
                 const double current_h0 =
                     (current.segs.front().ctrl[1] - entry.first).dot(bounds.start_dir);
@@ -10844,6 +12646,71 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     (exit_.first - current.segs.back().ctrl[2]).dot(bounds.end_dir);
 
                 std::vector<double> member_fractions = handle_fractions;
+                std::vector<double> ordered_start_fractions;
+                std::vector<double> ordered_end_fractions;
+                // 为共享端点族显式加入按方位单调排列的把手档位；共享入口
+                // 使用出口把手，共享出口使用入口把手。
+                for (const auto& endpoint_family : endpoint_families) {
+                    const bool shared_entry = endpoint_family.first ==
+                        "entry:" + conn->entry_lane_id;
+                    const bool shared_exit = endpoint_family.first ==
+                        "exit:" + conn->exit_lane_id;
+                    if ((!shared_entry && !shared_exit) ||
+                        endpoint_family.second.size() < 2)
+                        continue;
+                    std::vector<std::pair<double, ConnId>> bearings;
+                    for (const ConnId& member_id : endpoint_family.second) {
+                        const Connectivity* member =
+                            scene.view.connectivity(member_id);
+                        if (!member) continue;
+                        const auto member_entry = scene.view.entryFrame(
+                            member->entry_lane_id);
+                        const auto member_exit = scene.view.exitFrame(
+                            member->exit_lane_id);
+                        Vec2d axis = shared_entry
+                            ? member_entry.second : -member_exit.second;
+                        Vec2d ray = shared_entry
+                            ? member_exit.first - member_entry.first
+                            : member_entry.first - member_exit.first;
+                        if (axis.norm() < 1e-8 || ray.norm() < 1e-8)
+                            continue;
+                        axis.normalize();
+                        ray.normalize();
+                        bearings.emplace_back(
+                            std::atan2(cross2d(axis, ray), axis.dot(ray)),
+                            member_id);
+                    }
+                    std::sort(bearings.begin(), bearings.end(),
+                        [](const std::pair<double, ConnId>& a,
+                           const std::pair<double, ConnId>& b) {
+                            return std::tie(a.first, a.second) <
+                                   std::tie(b.first, b.second);
+                        });
+                    const auto rank = std::find_if(
+                        bearings.begin(), bearings.end(),
+                        [&](const std::pair<double, ConnId>& item) {
+                            return item.second == family[fi];
+                        });
+                    if (rank == bearings.end() || bearings.size() < 2)
+                        continue;
+                    const double position = static_cast<double>(
+                        std::distance(bearings.begin(), rank)) /
+                        static_cast<double>(bearings.size() - 1);
+                    const double ordered = 0.12 + 0.76 * position;
+                    auto& target = shared_entry
+                        ? ordered_end_fractions : ordered_start_fractions;
+                    target.push_back(ordered);
+                }
+                member_fractions.insert(member_fractions.end(),
+                    ordered_start_fractions.begin(), ordered_start_fractions.end());
+                member_fractions.insert(member_fractions.end(),
+                    ordered_end_fractions.begin(), ordered_end_fractions.end());
+                // 与闭包候选池使用相同的窄通道补池规则，不依赖族成员个数。
+                if (isDeclaredOrdinaryTurn(conn->turn_type) &&
+                    std::abs(cross2d(t0, chord.normalized())) <= 0.25 &&
+                    strictCandidateHasExactPhysicalRisk(current))
+                    for (int step = 1; step <= 25; ++step)
+                        member_fractions.push_back(0.04 * step);
                 if (chord.norm() <= 15.0)
                     member_fractions.insert(member_fractions.end(),
                                              short_turn_handle_fractions.begin(),
@@ -10869,9 +12736,10 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     BezierCurve natural;
                     if (strict_natural_reference_candidate(
                             entry.first, t0, exit_.first, t1, chord.norm(),
-                            turn_strength, natural)) {
+                            turn_strength, conn->turn_type, natural)) {
                         StrictOrdinaryCandidate item;
                         item.curve = std::move(natural);
+                        item.reference_priority = 0;
                         item.score = -1.0;
                         pending.push_back(std::move(item));
                     }
@@ -10908,14 +12776,19 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         candidate.segs.push_back(segment);
                         if (!ordinarySingleCubicControlsValid(
                                 candidate, entry.first, t0,
-                                exit_.first, t1, 1e-5, false) ||
+                                exit_.first, t1, 1e-5, true, conn->turn_type) ||
                             curveSelfIntersectsBusiness(candidate, 1.0))
                             continue;
                         const bool shape_ok = turn_strength <= 0.25
                             ? isStraightLikeShapeAcceptable(candidate, chord.norm())
                             : isNonUTurnTurnShapeAcceptable(
                                   candidate, chord.norm(), turn_strength);
-                        if (!shape_ok) {
+                        // 声明直行不能靠浅转分类的2.5曲率上限挤出针尖；
+                        // 避让恢复与两段直行使用相同的4m最小半径。
+                        if (!shape_ok ||
+                            (conn->turn_type == ConnTurnType::Straight &&
+                             candidate.maxCurvature(80) >
+                                 kOrdinaryStraightMaxCurvature)) {
                             ++debug_shape_reject;
                             continue;
                         }
@@ -10928,13 +12801,29 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                             chord.norm() - 1.10) +
                             pending_item.curve.maxCurvature(40) +
                             0.01 * pending_item.curve.arcLength();
+                        const double start_fraction = h0 /
+                            std::max(1e-8, bounds.start_max);
+                        const double end_fraction = h1 /
+                            std::max(1e-8, bounds.end_max);
+                        const auto matches_ordered = [](
+                                double value, const std::vector<double>& ordered) {
+                            return std::any_of(ordered.begin(), ordered.end(),
+                                [&](double preferred) {
+                                    return std::abs(value - preferred) <= 1e-6;
+                                });
+                        };
+                        if (matches_ordered(start_fraction,
+                                            ordered_start_fractions) ||
+                            matches_ordered(end_fraction,
+                                            ordered_end_fractions))
+                            pending_item.score -= 100.0;
                         pending.push_back(std::move(pending_item));
                     }
                 }
                 std::sort(pending.begin(), pending.end(),
                           [](const StrictOrdinaryCandidate& a,
                              const StrictOrdinaryCandidate& b) {
-                              return a.score < b.score;
+                              return a.precedes(b);
                           });
                 // 后续族内回溯最多只使用 24 个成员候选；物理门禁也只对
                 // 这个有界前缀求值。跨族闭包需要的更宽候选由下方独立的
@@ -10976,25 +12865,28 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     if (pools[fi].size() >= physical_budget)
                         break;
                 }
-                // 单段候选必须先经过物理门禁；只有确认单段池为空，且当前
-                // 曲线存在可归责的 RoadEdge 净距违约时，才启用极小的两段
-                // 路点回退。该回退专门处理 33 这类被路缘链挤成多段的连接，
-                // 不把普通边界/障碍物问题扩展成通用多段搜索。
+                // 两段回退只用于当前曲线存在物理风险、且把手网格没有任何
+                // 物理安全单段时。纯同簇冲突由上方的单段联合候选求解，不改变段数。
                 if (pools[fi].empty() &&
-                    strictCandidateHasRoadEdgeRisk(current) &&
+                    strictCandidateHasExactPhysicalRisk(current) &&
                     chord.norm() > 8.0) {
                     const Vec2d chord_dir = chord.normalized();
                     const Vec2d perpendicular(-chord_dir.y(), chord_dir.x());
                     const std::vector<double> waypoint_fractions = {
-                        0.08, 0.12, 0.16, 0.20};
+                        0.12, 0.16, 0.20, 0.24, 0.28, 0.32};
                     const std::vector<double> waypoint_offsets = {
-                        4.0, 5.0, 5.5, 6.0, 6.5, 7.0, 8.0};
+                        2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0};
                     constexpr std::size_t kRoadEdgeWaypointPoolLimit = 24;
                     std::unordered_set<std::string> waypoint_keys;
                     for (double fraction : waypoint_fractions) {
+                        // 每个纵向位置最多四条、每个横向位置最多一条，
+                        // 避免24个名额全被最早路点的近重复切向/alpha吃完。
+                        const std::size_t fraction_limit = std::min(
+                            kRoadEdgeWaypointPoolLimit, pools[fi].size() + 4);
                         for (double offset : waypoint_offsets) {
-                            if (pools[fi].size() >= kRoadEdgeWaypointPoolLimit)
+                            if (pools[fi].size() >= fraction_limit)
                                 break;
+                            const std::size_t offset_limit = pools[fi].size() + 1;
                             const Vec2d waypoint = entry.first +
                                 fraction * chord + offset * perpendicular;
                             const Vec2d from_start = waypoint - entry.first;
@@ -11009,7 +12901,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 mid_tangents.push_back(bisector.normalized());
                             mid_tangents.push_back(chord_dir);
                             for (const Vec2d& mid_tangent : mid_tangents) {
-                                if (pools[fi].size() >= kRoadEdgeWaypointPoolLimit)
+                                if (pools[fi].size() >= offset_limit)
                                     break;
                                 for (double alpha : {0.18, 0.26, 0.34}) {
                                     BezierCurve candidate = makeCurveFromKnots(
@@ -11031,14 +12923,16 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                     StrictOrdinaryCandidate item;
                                     item.curve = std::move(candidate);
                                     item.sampled = sampleStrictPairCurve(item.curve);
-                                    item.score = std::abs(offset) +
+                                    // 有可行单段时仍优先单段；只有联合约束
+                                    // 将其挡住，才选择更强的两段表达。
+                                    item.score = 1000.0 + std::abs(offset) +
                                         0.50 * std::abs(
                                             item.curve.arcLength() /
                                                 chord.norm() - 1.10) +
                                         item.curve.maxCurvature(40) +
                                         0.005 * item.curve.arcLength();
                                     pools[fi].push_back(std::move(item));
-                                    if (pools[fi].size() >= kRoadEdgeWaypointPoolLimit)
+                                    if (pools[fi].size() >= offset_limit)
                                         break;
                                 }
                             }
@@ -11046,7 +12940,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     }
                     if (isgDebugPairRepair())
                         fprintf(stderr,
-                                "[STRICT-ROADEDGE-WAYPOINT] family=%s member=%s pool=%zu\n",
+                                "[STRICT-PHYSICAL-WAYPOINT] family=%s member=%s pool=%zu\n",
                                 family_item.first.c_str(), family[fi].c_str(),
                                 pools[fi].size());
                 }
@@ -11071,12 +12965,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             // 外部阻塞者，其他有候选的成员仍需在同一事务中避开它。这样
             // 43123432 约束下的 33、出口族中的 34 不会把 1/2/31/32
             // 的联合收口提前短路。
-            bool has_empty_pool = false;
-            for (const auto& pool : pools)
-                has_empty_pool = has_empty_pool || pool.empty();
-            if (pools_valid && has_empty_pool &&
-                !family_has_current_physical_risk)
-                pools_valid = false;
+            // 空候选池成员保持为当前固定兄弟，剩余成员仍可联合调整；
+            // 一个成员的候选缺口不应阻断同族其它成员恢复为合法单段。
             if (pools_valid) {
                 std::vector<ConnId> nonempty_family;
                 std::vector<std::vector<StrictOrdinaryCandidate>> nonempty_pools;
@@ -11126,7 +13016,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 std::sort(pool.begin(), pool.end(),
                           [](const StrictOrdinaryCandidate& a,
                              const StrictOrdinaryCandidate& b) {
-                              return a.score < b.score;
+                              return a.precedes(b);
                           });
             if (family.size() == 2 &&
                 (pools[0].size() > kMaxStrictPoolCandidates ||
@@ -11134,6 +13024,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 struct CompatiblePair {
                     std::size_t first = 0;
                     std::size_t second = 0;
+                    std::size_t reference_priority = 0;
                     double score = std::numeric_limits<double>::infinity();
                 };
                 std::vector<CompatiblePair> compatible_pairs;
@@ -11143,12 +13034,14 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 struct PairQueueItem {
                     std::size_t first = 0;
                     std::size_t second = 0;
+                    std::size_t reference_priority = 0;
                     double score = std::numeric_limits<double>::infinity();
                 };
                 struct PairQueueGreater {
                     bool operator()(const PairQueueItem& a,
                                     const PairQueueItem& b) const {
-                        return a.score > b.score;
+                        return std::tie(a.reference_priority, a.score) >
+                            std::tie(b.reference_priority, b.score);
                     }
                 };
                 std::priority_queue<PairQueueItem,
@@ -11157,6 +13050,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 for (std::size_t i = 0; i < pools[0].size(); ++i) {
                     PairQueueItem item;
                     item.first = i;
+                    item.reference_priority = pools[0][i].reference_priority +
+                        pools[1].front().reference_priority;
                     item.score = pools[0][i].score + pools[1].front().score;
                     queue.push(item);
                 }
@@ -11178,6 +13073,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         CompatiblePair pair;
                         pair.first = item.first;
                         pair.second = item.second;
+                        pair.reference_priority = item.reference_priority;
                         pair.score = item.score;
                         compatible_pairs.push_back(pair);
                     }
@@ -11186,6 +13082,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         PairQueueItem next_item;
                         next_item.first = item.first;
                         next_item.second = next;
+                        next_item.reference_priority = pools[0][item.first].reference_priority +
+                            pools[1][next].reference_priority;
                         next_item.score = pools[0][item.first].score +
                             pools[1][next].score;
                         queue.push(next_item);
@@ -11193,7 +13091,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 }
                 std::sort(compatible_pairs.begin(), compatible_pairs.end(),
                           [](const CompatiblePair& a, const CompatiblePair& b) {
-                              return a.score < b.score;
+                              return std::tie(a.reference_priority, a.score) <
+                                  std::tie(b.reference_priority, b.score);
                           });
                 std::vector<std::unordered_set<std::size_t>> protected_indices(2);
                 const std::size_t protected_pair_count = std::min<std::size_t>(
@@ -11273,6 +13172,16 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 auto ia = final_idx.find(family[i]);
                 if (ia == final_idx.end() || !results[ia->second].curve)
                     continue;
+                const bool has_single_candidate = std::any_of(
+                    pools[i].begin(), pools[i].end(),
+                    [](const StrictOrdinaryCandidate& item) {
+                        return item.curve.numSegments() == 1;
+                    });
+                // 当前多段若已有物理安全单段域，也计入可消除的问题；否则
+                // “总问题数必须下降”的搜索会在零交叉时拒绝所有单段收敛解。
+                if (has_single_candidate &&
+                    results[ia->second].curve->numSegments() > 1)
+                    current_strict_issues += 10;
                 for (std::size_t j = i + 1; j < family.size(); ++j) {
                     if (!strict_family_pair_required(family[i], family[j]))
                         continue;
@@ -11326,7 +13235,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     (current_control_cross ? 1 : 0);
                 for (std::size_t ci = 0; ci < pools[fi].size(); ++ci) {
                     const BezierCurve& candidate = pools[fi][ci].curve;
-                    const bool candidate_cross = sampledCurvesIntersectBusiness(
+                        const bool candidate_cross = sampledCurvesIntersectBusiness(
                         pools[fi][ci].sampled,
                         strict_result_samples.at(other_id),
                         kOrdinaryFamilyCurveCrossTol);
@@ -11414,7 +13323,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                       [&](std::size_t a, std::size_t b) {
                           if (pools[a].size() != pools[b].size())
                               return pools[a].size() < pools[b].size();
-                          return pools[a].front().score < pools[b].front().score;
+                          return pools[a].front().precedes(pools[b].front());
                       });
 
             auto exact_combination_is_clean = [&]() {
@@ -11427,8 +13336,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                             continue;
                         const BezierCurve& a = pools[i][selected_index[i]].curve;
                         const BezierCurve& b = pools[j][selected_index[j]].curve;
-                        if (curvesIntersectBusiness(
-                                a, b, kOrdinaryFamilyCurveCrossTol))
+                        if (strictPairConflictByIds(
+                                family[i], a, family[j], b))
                             return false;
                     }
                 }
@@ -11449,8 +13358,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     const BezierCurve& candidate =
                         pools[fi][selected_index[fi]].curve;
                     const BezierCurve& other = *results[oi->second].curve;
-                    if (curvesIntersectBusiness(
-                            candidate, other, kOrdinaryFamilyCurveCrossTol))
+                    if (strictPairConflictByIds(
+                            family[fi], candidate, other_id, other))
                         return false;
                 }
                 return true;
@@ -11552,7 +13461,6 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 std::vector<ConnId> closure_ids = family;
                 std::unordered_set<ConnId> closure_id_set(
                     closure_ids.begin(), closure_ids.end());
-                const std::vector<ConnId> closure_roots = family;
                 // 只在后面的“全部候选均被挡住”判定成立时加入外部连接。
                 if (isgDebugPairRepair()) {
                     fprintf(stderr, "[STRICT-CLOSURE] %s ids=",
@@ -11564,6 +13472,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 bool closure_pool_ok = closure_ids.size() >= family.size();
                 std::unordered_map<ConnId,
                     std::vector<StrictOrdinaryCandidate>> closure_pools;
+                std::unordered_set<ConnId> closure_unavailable_ids;
+                std::unordered_set<ConnId> closure_waypoint_retry_ids;
                 // 闭包搜索与普通族收口使用同一候选生成规则，但不能复用普通族
                 // 截断后的 24 个近当前候选；跨端点族联动时可行解往往需要让
                 // 某个外部阻塞者明显偏离当前形态。只在实际触发闭包时扩大到
@@ -11590,6 +13500,10 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         return false;
                     const BezierCurve& current = *results[ri->second].curve;
                     if (current.numSegments() == 1)
+                        return true;
+                    // 非固定成员的旧多段若已穿边/出面，不能作为不可移动屏障
+                    // 锁死其它族。允许重建其合法单段候选；提交仍整闭包审计。
+                    if (strictCandidateHasExactPhysicalRisk(current))
                         return true;
                     // 已经由物理/同簇联合搜索得到的近直行两段曲线也是
                     // 可变闭包成员。只有这种长弦、近直行且当前形态本身合格
@@ -11618,6 +13532,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     strict_pair_neighbors[pair.id_b].push_back(&pair);
                 }
                 auto build_missing_closure_pools = [&]() {
+                    std::vector<ConnId> unavailable;
                     for (std::size_t ci = 0;
                          ci < closure_ids.size() && closure_pool_ok; ++ci) {
                         if (closure_pools.count(closure_ids[ci]))
@@ -11638,7 +13553,13 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 scene.view.connectivity(closure_ids[ci]);
                             const auto baseline_ri =
                                 final_idx.find(closure_ids[ci]);
-                            if (baseline_conn && baseline_ri != final_idx.end() &&
+                            const bool reused_has_safe_single = std::any_of(
+                                reused_pool.begin(), reused_pool.end(),
+                                [](const StrictOrdinaryCandidate& item) {
+                                    return item.curve.numSegments() == 1;
+                                });
+                            if (!reused_has_safe_single && baseline_conn &&
+                                baseline_ri != final_idx.end() &&
                                 results[baseline_ri->second].curve &&
                                 results[baseline_ri->second].curve->numSegments() == 2) {
                                 const BezierCurve& baseline =
@@ -11718,16 +13639,60 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 : expanded_closure_member
                                     ? 128
                                 : closure_pool_limit;
-                        closure_pool_ok = build_strict_closure_pool(
-                            closure_ids[ci], pool, member_pool_limit);
-                        if (closure_pool_ok)
+                        const ConnId id = closure_ids[ci];
+                        const bool built = build_strict_closure_pool(
+                            id, pool, member_pool_limit);
+                        if (built && !pool.empty()) {
                             closure_pools.emplace(
-                                closure_ids[ci], std::move(pool));
+                                id, std::move(pool));
+                        } else {
+                            const auto baseline = final_idx.find(id);
+                            const bool has_risky_baseline =
+                                baseline != final_idx.end() &&
+                                results[baseline->second].curve &&
+                                strictCandidateHasExactPhysicalRisk(
+                                    *results[baseline->second].curve);
+                            const bool has_safe_baseline =
+                                baseline != final_idx.end() &&
+                                results[baseline->second].curve &&
+                                !has_risky_baseline;
+                            const bool is_root = std::find(
+                                family.begin(), family.end(), id) != family.end();
+                            // 新发现的兄弟若没有合法候选但现状物理安全，保留为
+                            // 固定约束参与闭包；空池本身不应让整个事务提前失败。
+                            // 原始根成员或物理违约成员没有可用修复候选时仍然失败。
+                            if (!is_root && has_safe_baseline &&
+                                !(strict_pool_stop && strict_pool_stop())) {
+                                unavailable.push_back(id);
+                                closure_unavailable_ids.insert(id);
+                            } else if (!is_root && has_risky_baseline &&
+                                       is_movable_closure_member(id) &&
+                                       !(strict_pool_stop && strict_pool_stop())) {
+                                // 新增成员的单段池为空时，先给物理违约基线
+                                // 一次有界两段候选补充机会；候选仍须通过
+                                // 完整物理与闭包相交审计后才能保留。
+                                closure_waypoint_retry_ids.insert(id);
+                            } else {
+                                closure_pool_ok = false;
+                            }
+                        }
+                    }
+                    if (!unavailable.empty()) {
+                        for (const ConnId& id : unavailable)
+                            closure_id_set.erase(id);
+                        closure_ids.erase(std::remove_if(
+                            closure_ids.begin(), closure_ids.end(),
+                            [&](const ConnId& id) {
+                                return std::find(unavailable.begin(),
+                                                 unavailable.end(), id) !=
+                                    unavailable.end();
+                            }), closure_ids.end());
                     }
                 };
                 build_missing_closure_pools();
                 if (isgDebugPairRepair() &&
-                    (family_item.first == "entry:43128385" ||
+                    (std::getenv("ISG_DEBUG_ALL_CLOSURES") ||
+                     family_item.first == "entry:43128385" ||
                      family_item.first == "exit:43128388")) {
                     fprintf(stderr, "[STRICT-CLOSURE] %s initial pools ok=%d ",
                             family_item.first.c_str(), closure_pool_ok ? 1 : 0);
@@ -11740,9 +13705,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     fprintf(stderr, "\n");
                 }
 
-                // 单段候选域完全没有相容支撑时，长距离近直行连接允许一次
-                // 有界的路点回退。该回退只扩充真正无支撑关系的一侧，避免把
-                // 短转向和大闭包全部改成多段；候选仍进入同一闭包矩阵和 AC3，
+                // 当前物理违约且没有合法单段时，长连接允许一次有界路点
+                // 回退。该回退不为单纯同簇冲突增加段数；候选仍进入闭包矩阵和 AC3，
                 // 因而不会以新增相交、贴合或重叠换取目标对的消除。
                 auto append_strict_waypoint_candidates = [&](const ConnId& id) {
                     if (!closure_pool_ok || !is_movable_closure_member(id))
@@ -11760,11 +13724,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     const Vec2d t1 = exit_.second.normalized();
                     const double turn_strength = std::abs(
                         cross2d(t0, chord.normalized()));
-                    // 严格闭包的路点回退也可服务于中等浅转向（如 4），
-                    // 但不把急转向变成通用多段搜索。最终候选仍由转向分支
-                    // 的弧长、曲率、单向转角和横向偏差门禁控制。
-                    if (turn_strength > 0.60)
-                        return false;
+                    // 只有物理违约且无合法单段的成员才可进入此有界回退。
+                    // 急转向同样可能因道路边缘需要避让，不能仅按弦偏角拒绝
+                    // 整个闭包；转向形态、物理与相交门禁仍逐候选执行。
 
                     const Vec2d perpendicular(
                         -chord.y() / chord.norm(), chord.x() / chord.norm());
@@ -11782,9 +13744,15 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         ? std::vector<double>{0.18, 0.24, 0.30}
                         : std::vector<double>{0.12, 0.18, 0.24, 0.30, 0.36, 0.42};
                     std::vector<StrictOrdinaryCandidate> pending;
+                    constexpr std::size_t kMaxWaypointTrials = 2048;
+                    std::size_t waypoint_trials = 0;
                     for (double fraction : fractions) {
+                        if (waypoint_trials >= kMaxWaypointTrials)
+                            break;
                         const Vec2d base = entry.first + fraction * chord;
                         for (double offset : offsets) {
+                            if (waypoint_trials >= kMaxWaypointTrials)
+                                break;
                             const Vec2d waypoint = base + offset * perpendicular;
                             if ((waypoint - entry.first).norm() < 0.30 ||
                                 (exit_.first - waypoint).norm() < 0.30)
@@ -11804,6 +13772,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 mid_tangents.push_back(chord.normalized());
                             for (const Vec2d& mid_tangent : mid_tangents) {
                                 for (double alpha : alphas) {
+                                    if (waypoint_trials++ >= kMaxWaypointTrials)
+                                        break;
                                     BezierCurve candidate = makeCurveFromKnots(
                                         {entry.first, waypoint, exit_.first},
                                         {t0, mid_tangent, t1}, alpha);
@@ -11843,31 +13813,43 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     // 有界；宽池若已有 512 条也最多再增加 96 条。
                     const std::size_t waypoint_pool_limit =
                         pool.size() + kMaxWaypointCandidates;
+                    const std::size_t initial_pool_size = pool.size();
+                    // 与单段宽池共用精确键；追加阶段只检查集合，不再重算
+                    // 所有已接受曲线的键。候选顺序和追加上限保持原语义。
+                    std::unordered_set<std::string> pool_keys;
+                    for (const auto& existing : pool)
+                        pool_keys.insert(strict_curve_key(existing.curve));
                     for (auto& item : pending) {
                         if (pool.size() >= waypoint_pool_limit)
                             break;
                         const std::string key = strict_curve_key(item.curve);
-                        bool duplicate = false;
-                        for (const auto& existing : pool) {
-                            if (strict_curve_key(existing.curve) == key) {
-                                duplicate = true;
-                                break;
-                            }
-                        }
-                        if (!duplicate)
+                        if (pool_keys.insert(key).second)
                             pool.push_back(std::move(item));
                     }
                     if (isgDebugPairRepair())
                         fprintf(stderr,
                                 "[STRICT-WAYPOINT-POOL] id=%s added=%zu total=%zu\n",
-                                id.c_str(), pool.size() -
-                                    std::min<std::size_t>(pool.size(),
-                                                          waypoint_pool_limit -
-                                                              kMaxWaypointCandidates),
+                                id.c_str(), pool.size() - initial_pool_size,
                                 pool.size());
-                    return pool.size() > waypoint_pool_limit -
-                        kMaxWaypointCandidates;
+                    return pool.size() > initial_pool_size;
                 };
+
+                auto retry_empty_risky_closure_pools = [&]() {
+                    std::vector<ConnId> pending(
+                        closure_waypoint_retry_ids.begin(),
+                        closure_waypoint_retry_ids.end());
+                    std::sort(pending.begin(), pending.end());
+                    for (const ConnId& id : pending) {
+                        if (!closure_pool_ok)
+                            break;
+                        if (!append_strict_waypoint_candidates(id)) {
+                            closure_pool_ok = false;
+                            break;
+                        }
+                        closure_waypoint_retry_ids.erase(id);
+                    }
+                };
+                retry_empty_risky_closure_pools();
 
                 std::unordered_set<ConnId> waypoint_targets;
                 std::unordered_set<ConnId> waypoint_expanded_ids;
@@ -11887,21 +13869,18 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     if (chord.norm() <= 15.0 || entry.second.norm() <= 1e-8 ||
                         exit_.second.norm() <= 1e-8)
                         return false;
-                    const double turn_strength = std::abs(
-                        cross2d(entry.second.normalized(), chord.normalized()));
-                    // 当前已是物理安全的近直行单段时，优先保留单段表达。
-                    // 只有已有两段状态，或当前单段本身确有物理风险，才允许
-                    // 通过闭包路点回退改变段数；否则会把 68 这类已经安全的
-                    // 单段曲线变形成多段来换取局部组合可行。
-                    if (turn_strength <= 0.25 && ri != final_idx.end() &&
-                        results[ri->second].curve &&
-                        results[ri->second].curve->numSegments() == 1 &&
+                    // 闭包中的路点候选仅用于当前物理违约且没有物理安全
+                    // 单段可选的成员；同簇组合无支撑本身不能成为拆段理由。
+                    if (ri == final_idx.end() || !results[ri->second].curve ||
                         !strictCandidateHasExactPhysicalRisk(
-                            *results[ri->second].curve))
+                            *results[ri->second].curve) ||
+                        std::any_of(closure_pools[id].begin(),
+                                    closure_pools[id].end(),
+                            [](const StrictOrdinaryCandidate& candidate) {
+                                return candidate.curve.numSegments() == 1;
+                            }))
                         return false;
-                    return chord.norm() > 15.0 && entry.second.norm() > 1e-8 &&
-                        exit_.second.norm() > 1e-8 &&
-                        turn_strength <= 0.60;
+                    return true;
                 };
                 for (const auto& pair : cluster_solver_.pairs()) {
                     if (pair.exempt == CrossExemption::StructuralCross)
@@ -11916,9 +13895,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         bool supported = false;
                         for (const auto& candidate_a : pool_a) {
                             for (const auto& candidate_b : pool_b) {
-                                if (!sampledCurvesIntersectBusiness(
-                                        candidate_a.sampled, candidate_b.sampled,
-                                        kSharedEndpointPairCrossTol)) {
+                                    if (!sampledCurvesIntersectBusiness(
+                                            candidate_a.sampled, candidate_b.sampled,
+                                            kStrictSameClusterEndpointTol)) {
                                     supported = true;
                                     break;
                                 }
@@ -11947,7 +13926,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         for (const auto& candidate : closure_pools[variable]) {
                             if (!sampledCurvesIntersectBusiness(
                                     candidate.sampled, fixed_it->second,
-                                    kSharedEndpointPairCrossTol)) {
+                                    kStrictSameClusterEndpointTol)) {
                                 supported = true;
                                 break;
                             }
@@ -11969,10 +13948,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 // 每轮发现数只在升级重试轮放宽，仍受成员、候选和节点预算约束。
                 const std::size_t closure_discovery_per_round =
                     (closure_escalate && family.size() >= 4) ? 2u : 1u;
-                // 二元族的前几轮可能先发现旁路阻塞者（本例先发现 3、64），
-                // 而新变量的唯一支撑又会被另一个外部连接（65）挡住。允许
-                // 有界传递发现即可形成实际闭包；每轮最多发现一个普通兄弟，
-                // 仍受成员上限、候选上限和节点上限约束。
+                // 升级重试只扩大大型族的传递发现预算；小族继续使用短搜索，
+                // 防止候选关系图扩展成昂贵的全路口搜索。
                 const int closure_max_rounds =
                     (closure_escalate && family.size() >= 4) ? 3
                     : family.size() == 2 ? 4 : 1;
@@ -11988,7 +13965,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     // 相交、物理或形态约束。
                     std::unordered_map<ConnId, std::vector<unsigned char>>
                         core_supported;
-                    for (const ConnId& variable_id : closure_roots) {
+                    for (const ConnId& variable_id : closure_ids) {
                         const auto pool_it = closure_pools.find(variable_id);
                         if (pool_it == closure_pools.end())
                             continue;
@@ -12021,10 +13998,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 for (const auto& other_candidate :
                                      other_pool_it->second) {
                                     const double endpoint_tol =
-                                        (candidate.curve.numSegments() > 1 ||
-                                         other_candidate.curve.numSegments() > 1)
-                                        ? kStrictSameClusterEndpointTol
-                                        : kSharedEndpointPairCrossTol;
+                                        kStrictSameClusterEndpointTol;
                                     if (!sampledCurvesIntersectBusiness(
                                             candidate.sampled,
                                             other_candidate.sampled,
@@ -12051,7 +14025,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         core_blocked_by_variable;
                     std::unordered_map<ConnId, std::unordered_set<ConnId>>
                         core_escape_by_variable;
-                    for (const ConnId& variable_id : closure_roots) {
+                    for (const ConnId& variable_id : closure_ids) {
                         const auto pool_it = closure_pools.find(variable_id);
                         if (pool_it == closure_pools.end())
                             continue;
@@ -12074,6 +14048,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 else
                                     continue;
                                 if (closure_id_set.count(other_id) ||
+                                    closure_unavailable_ids.count(other_id) ||
                                     pair.exempt == CrossExemption::StructuralCross)
                                     continue;
                                 if (!discovered_conflicts.count(other_id) &&
@@ -12086,9 +14061,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 const auto other_sample =
                                     strict_result_samples.find(other_id);
                                 if (other_sample == strict_result_samples.end() ||
-                                    !sampledCurvesIntersectBusiness(
+                                    sampledCurvesIntersectBusiness(
                                         candidate.sampled, other_sample->second,
-                                        kSharedEndpointPairCrossTol))
+                                        kStrictSameClusterEndpointTol))
                                     continue;
                                 // 族内候选可能分别被不同外部兄弟阻塞：没有任意
                                 // 一条兄弟会独占挡住全部候选，但这些阻塞的并集
@@ -12133,6 +14108,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 else
                                     continue;
                                 if (closure_id_set.count(other_id) ||
+                                    closure_unavailable_ids.count(other_id) ||
                                     pair.exempt == CrossExemption::StructuralCross ||
                                     !is_movable_closure_member(other_id))
                                     continue;
@@ -12147,7 +14123,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 const bool conflict = sampledCurvesIntersectBusiness(
                                     pool_it->second[candidate_index].sampled,
                                     other_sample->second,
-                                    kSharedEndpointPairCrossTol);
+                                    kStrictSameClusterEndpointTol);
                                 if (!conflict)
                                     core_escape_by_variable[other_id].insert(
                                         variable_id);
@@ -12209,8 +14185,10 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     if (discovered.empty())
                         break;
                     build_missing_closure_pools();
+                    retry_empty_risky_closure_pools();
                     if (isgDebugPairRepair() &&
-                        (family_item.first == "entry:43128385" ||
+                        (std::getenv("ISG_DEBUG_ALL_CLOSURES") ||
+                     family_item.first == "entry:43128385" ||
                          family_item.first == "exit:43128388")) {
                         fprintf(stderr, "[STRICT-CLOSURE] %s round=%d pools ok=%d ",
                                 family_item.first.c_str(), closure_round,
@@ -12250,19 +14228,17 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     closure_index[closure_ids[ci]] = ci;
                 if (closure_pool_ok) {
                     const auto closure_forbidden =
-                        [&](const BezierCurve& curve_a, const SampledCurve& a,
+                        [&](const ConnId& id_a, const BezierCurve& curve_a,
+                            const SampledCurve& a, const ConnId& id_b,
                             const BezierCurve& curve_b, const SampledCurve& b) {
-                            // 闭包的组合硬门禁只判断真实曲线在连接点外的
-                            // 相交/接触/重叠。控制折线互穿是候选排序前兆，
-                            // 不能在跨端点族的事务中当作真实几何无解；否则
-                            // 合法的扇出顺序会被前兆门禁提前清空。
-                            const double endpoint_tol =
-                                (curve_a.numSegments() > 1 ||
-                                 curve_b.numSegments() > 1)
-                                ? kStrictSameClusterEndpointTol
-                                : kSharedEndpointPairCrossTol;
+                            // 控制点方位只影响候选排序，不构成额外的几何拒绝；
+                            // 闭包仍按最终同簇审计的端点容差检查实际曲线相交。
+                            (void)id_a;
+                            (void)curve_a;
+                            (void)id_b;
+                            (void)curve_b;
                             return sampledCurvesIntersectBusiness(
-                                       a, b, endpoint_tol);
+                                    a, b, kStrictSameClusterEndpointTol);
                         };
                     for (const auto& pair : cluster_solver_.pairs()) {
                         if (pair.exempt == CrossExemption::StructuralCross)
@@ -12298,7 +14274,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                                 for (std::size_t bi = 0; bi < pool_b.size(); ++bi)
                                     item.conflict[ai * pool_b.size() + bi] =
                                         closure_forbidden(
+                                            closure_ids[item.a],
                                             pool_a[ai].curve, pool_a[ai].sampled,
+                                            closure_ids[item.b],
                                             pool_b[bi].curve, pool_b[bi].sampled)
                                             ? 1 : 0;
                         } else {
@@ -12314,7 +14292,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                             item.conflict.resize(pool.size(), 0);
                             for (std::size_t ai = 0; ai < pool.size(); ++ai)
                                 item.conflict[ai] = closure_forbidden(
-                                    pool[ai].curve, pool[ai].sampled,
+                                    variable_id, pool[ai].curve, pool[ai].sampled,
+                                    fixed_id,
                                     *results[final_idx.at(fixed_id)].curve,
                                     fixed) ? 1 : 0;
                         }
@@ -12322,7 +14301,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                     }
                 }
                 if (isgDebugPairRepair() &&
-                    (family_item.first == "entry:43128385" ||
+                    (std::getenv("ISG_DEBUG_ALL_CLOSURES") ||
+                     family_item.first == "entry:43128385" ||
                      family_item.first == "exit:43128388")) {
                     for (const auto& item : closure_pairs) {
                         const std::size_t active_conflicts =
@@ -12374,14 +14354,27 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         changed = false;
                         for (const auto& item : closure_pairs) {
                             if (item.b == std::numeric_limits<std::size_t>::max()) {
+                                bool removed_value = false;
                                 for (std::size_t ai = 0;
                                      ai < closure_domains[item.a].size(); ++ai) {
                                     if (domain_has_value(item.a, ai) &&
                                         item.conflict[ai]) {
                                         closure_domains[item.a][ai] = 0;
                                         changed = true;
+                                        removed_value = true;
                                     }
                                 }
+                                // 仅诊断：记录真实清空候选域的固定邻居，避免后续
+                                // 二元传播只报连带受害者而掩盖最早的阻塞关系；
+                                // 已空的域不会把后续邻居重复记成清空原因。
+                                if (removed_value && isgDebugPairRepair() &&
+                                    std::getenv("ISG_DEBUG_ALL_CLOSURES") &&
+                                    std::count(closure_domains[item.a].begin(),
+                                               closure_domains[item.a].end(),
+                                               static_cast<unsigned char>(1)) == 0)
+                                    fprintf(stderr, "[STRICT-FIXED-CLEAR] %s %s blocked by %s\n",
+                                            family_item.first.c_str(),
+                                            closure_ids[item.a].c_str(), item.fixed_id.c_str());
                                 continue;
                             }
                             const std::size_t a_size =
@@ -12428,7 +14421,8 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                             }
                             if (!a_has_value || !b_has_value) {
                                 if (isgDebugPairRepair() &&
-                                    (family_item.first == "entry:43128385" ||
+                                    (std::getenv("ISG_DEBUG_ALL_CLOSURES") ||
+                     family_item.first == "entry:43128385" ||
                                      family_item.first == "exit:43128388")) {
                                     const auto active_count =
                                         [&](std::size_t ci) {
@@ -12493,8 +14487,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                             if (fixed_it == final_idx.end() ||
                                 !results[fixed_it->second].curve)
                                 return false;
-                            if (strictPairHasExactCross(
-                                    selected_a.curve,
+                            if (strictPairConflictByIds(
+                                    closure_ids[item.a], selected_a.curve,
+                                    item.fixed_id,
                                     *results[fixed_it->second].curve))
                                 return false;
                             continue;
@@ -12502,8 +14497,9 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                         const StrictOrdinaryCandidate& selected_b =
                             closure_pools[closure_ids[item.b]][
                                 closure_selected[item.b]];
-                        if (strictPairHasExactCross(
-                                selected_a.curve, selected_b.curve))
+                        if (strictPairConflictByIds(
+                                closure_ids[item.a], selected_a.curve,
+                                closure_ids[item.b], selected_b.curve))
                             return false;
                     }
                     return true;
@@ -12617,21 +14613,20 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             strict_changed_last_pass.swap(strict_changed_this_pass);
             strict_failed_last_pass.swap(strict_failed_this_pass);
         }
-    }
     if (isgProfile()) {
         fprintf(stderr, "[ISG_PROFILE] ordinary shared family stage %.3f ms\n",
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - ordinary_family_stage_t0).count());
     }
 
-    // 所有扇出族和闭包事务完成后再做一次普通形态审计口径收口。后续的
-    // 配对/族修复可能把已经合规的单段把手改成反曲率 S 形，或把物理绕行
-    // 候选改成审计不接受的 waypoint；此处只尝试有限单段恢复，并保持当前
-    // 物理状态与同簇交叉数不恶化，避免把形态修复重新变成全局搜索。
+    // 所有扇出族和闭包事务完成后再做一次普通形态审计口径收口。每条普通多段
+    // 都尝试有限单段恢复；只有替代单段通过物理、形态和同簇检查时才提交，
+    // 因而确需 Boundary/Obstacle 避让的多段仍会保留。
     {
         auto final_shape_idx = resultIndexById(results);
         auto final_shape_done = curveMapFromResults(results);
         for (const auto& conn : input.connectivities) {
+            if (compatibility_expired()) break;
             if (preserved_fixed_ids.count(conn.id) || conn.fixed_shape ||
                 isGeometricUTurnConn(conn, input))
                 continue;
@@ -12641,31 +14636,101 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
             const auto entry = scene.view.entryFrame(conn.entry_lane_id);
             const auto exit_ = scene.view.exitFrame(conn.exit_lane_id);
             const Vec2d chord = exit_.first - entry.first;
-            if (chord.norm() < 1e-8 || isFinalOrdinaryShapeAcceptable(
-                    *results[ri->second].curve, entry.first, entry.second,
-                    exit_.first, exit_.second))
+            if (chord.norm() < 1e-8)
+                continue;
+            const BezierCurve& current = *results[ri->second].curve;
+            const bool current_shape_ok = isFinalOrdinaryShapeAcceptable(
+                current, entry.first, entry.second, exit_.first,
+                exit_.second, conn.turn_type);
+            const bool should_try_single = current.numSegments() > 1;
+            if (current_shape_ok && !should_try_single)
                 continue;
             auto siblings = buildSiblings(
                 conn.id, final_shape_done, cluster_solver_, input.connectivities,
                 pure_geometry, &preserved_fixed_ids);
             auto sampled = sampleSiblingsForIntersections(siblings);
-            const BezierCurve& current = *results[ri->second].curve;
-            const int current_cross = constrainedCrossCountForId(
-                conn.id, current, results, final_shape_idx,
-                constrainedNeighborMap(results, cluster_solver_),
-                kClusterEndpointTol);
             BezierCurve restored = current;
-            bool restored_ok = tryNaturalSingleCubicIfSafe(
-                entry.first, entry.second, exit_.first, exit_.second,
-                input, sdf, sampled, true, restored,
-                isDeclaredOrdinaryTurn(conn.turn_type));
-            if (!restored_ok)
-                restored_ok = tryNaturalStraightSingleCubicIfSafe(
+            bool restored_ok = false;
+            if (should_try_single) {
+                auto context = CurveGenerationContextBuilder().build(
+                    scene, conn, direction_cfg_.uturn_alignment_scope,
+                    &cluster_solver_);
+                context.profile.samples = 128;
+                context.profile.enforce_fence =
+                    !input.area.geometry.outer.empty();
+                context.profile.check_self_intersection = true;
+                context.profile.check_obstacle = true;
+                context.profile.check_boundary = true;
+                context.profile.check_g1 = true;
+                context.profile.check_ordinary_shape = true;
+                context.profile.check_cluster = false;
+                context.profile.road_edge_clearance =
+                    roadEdgeAvoidanceClearanceForMode(input.mode);
+                GenerationState single_state;
+                for (const auto& item : final_shape_done)
+                    single_state.accepted_curves[item.first] = item.second;
+                ConstraintEvaluator single_evaluator;
+                const auto bounds = ordinarySingleCubicHandleBounds(
+                    entry.first, entry.second, exit_.first, exit_.second, true, conn.turn_type);
+                const std::vector<double> fractions = {
+                    0.20, 1.0 / 3.0, 0.50, 2.0 / 3.0, 0.80, 1.0};
+                for (double f0 : fractions) {
+                    for (double f1 : fractions) {
+                        BezierSegment segment;
+                        segment.ctrl[0] = entry.first;
+                        segment.ctrl[1] = entry.first + bounds.start_dir *
+                            std::max(bounds.start_min,
+                                std::min(bounds.start_max, f0 * bounds.start_max));
+                        segment.ctrl[2] = exit_.first - bounds.end_dir *
+                            std::max(bounds.end_min,
+                                std::min(bounds.end_max, f1 * bounds.end_max));
+                        segment.ctrl[3] = exit_.first;
+                        BezierCurve candidate;
+                        candidate.segs.push_back(segment);
+                        if (!ordinarySingleCubicControlsValid(
+                                candidate, entry.first, entry.second,
+                                exit_.first, exit_.second, 1e-5, true, conn.turn_type) ||
+                            curveSelfIntersectsBusiness(candidate, 1.0) ||
+                            !isFinalOrdinaryShapeAcceptable(
+                                candidate, entry.first, entry.second,
+                                exit_.first, exit_.second, conn.turn_type))
+                            continue;
+                        const ConstraintReport report = single_evaluator.evaluate(
+                            candidate, context, single_state);
+                        const bool has_hard_violation = std::any_of(
+                            report.results.begin(), report.results.end(),
+                            [](const ConstraintResult& item) {
+                                return item.severity == ConstraintSeverity::Hard &&
+                                    item.state == ConstraintState::Violated;
+                            });
+                        if (has_hard_violation)
+                            continue;
+                        const int candidate_cross = constrainedCrossCountForId(
+                            conn.id, candidate, results, final_shape_idx,
+                            constrainedNeighborMap(results, cluster_solver_),
+                            kClusterEndpointTol);
+                        if (candidate_cross != 0)
+                            continue;
+                        restored = std::move(candidate);
+                        restored_ok = true;
+                        break;
+                    }
+                    if (restored_ok)
+                        break;
+                }
+            } else {
+                restored_ok = tryNaturalSingleCubicIfSafe(
                     entry.first, entry.second, exit_.first, exit_.second,
-                    input, sdf, sampled, true, restored);
+                    input, sdf, sampled, true, restored,
+                    isDeclaredOrdinaryTurn(conn.turn_type));
+                if (!restored_ok)
+                    restored_ok = tryNaturalStraightSingleCubicIfSafe(
+                        entry.first, entry.second, exit_.first, exit_.second,
+                        input, sdf, sampled, true, restored);
+            }
             if (!restored_ok || !isFinalOrdinaryShapeAcceptable(
                     restored, entry.first, entry.second,
-                    exit_.first, exit_.second))
+                    exit_.first, exit_.second, conn.turn_type))
                 continue;
             const CurveRisk risk = assessCurveRisk(
                 restored, input, sdf, sampled, true);
@@ -12673,7 +14738,7 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
                 conn.id, restored, results, final_shape_idx,
                 constrainedNeighborMap(results, cluster_solver_),
                 kClusterEndpointTol);
-            if (risk.physical() || restored_cross > current_cross)
+            if (risk.physical() || restored_cross != 0)
                 continue;
             setConnectivityCurveGeometry(results[ri->second], restored);
             validate(results[ri->second], input, sdf);
@@ -12682,6 +14747,51 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
         }
     }
 
+    // 入口/出口族搜索与形态恢复都会改写曲线；只在它们全部结束后，
+    // 按最终几何重新构建跨端点约束闭包，避免后续阶段覆盖联合解。
+    strict_pool_stop = std::function<bool()>();
+    solve_joint_candidates();
+        }
+    }
+
+    // 少段必要性是最终表达约束，不能依赖已耗尽的联合/兼容搜索预算。
+    // 先试共同自然参照，再试固定36项单段域；每项对当前整图执行公共硬审计，
+    // 只提交完全合格的单段替代。避免51这类早期避让两段在邻居变化后永久残留。
+    {
+        GenerationState state;
+        for(const auto& cc:results)if(cc.curve)state.accepted_curves[cc.id]=*cc.curve;
+        for(auto& cc:results) {
+            const auto* conn=scene.view.connectivity(cc.id);
+            if(!conn || !cc.curve || cc.curve->numSegments()==1 || conn->fixed_shape ||
+                preserved_fixed_ids.count(cc.id) || isGeometricUTurnConn(*conn,input))continue;
+            auto context=CurveGenerationContextBuilder().build(scene,*conn,direction_cfg_.uturn_alignment_scope,&cluster_solver_);
+            context.profile.samples=256;context.profile.check_g1=true;context.profile.check_ordinary_shape=true;
+            context.profile.check_ordinary_min_segments=false;context.profile.check_cluster=true;
+            context.profile.allow_structural_cross=true;context.profile.cluster_endpoint_tolerance=0.15;
+            context.profile.road_edge_clearance=roadEdgeAvoidanceClearanceForMode(input.mode);
+            std::vector<BezierCurve> candidates;
+            candidates.push_back(OrdinaryCurveInitializer().buildPreferredSingleCubic(context.entry.first,
+                context.entry.second,context.exit.first,context.exit.second,conn->turn_type));
+            const auto b=ordinarySingleCubicHandleBounds(context.entry.first,context.entry.second,
+                context.exit.first,context.exit.second,true,conn->turn_type);
+            for(double f0:{0.20,1./3,0.50,2./3,0.80,1.0})for(double f1:{0.20,1./3,0.50,2./3,0.80,1.0}) {
+                BezierCurve c;BezierSegment s;
+                s.ctrl={{context.entry.first,context.entry.first+b.start_dir*std::max(b.start_min,b.start_max*f0),
+                    context.exit.first-b.end_dir*std::max(b.end_min,b.end_max*f1),context.exit.first}};
+                c.segs.push_back(s);candidates.push_back(c);
+            }
+            for(const auto& c:candidates) {
+                if(ConstraintEvaluator().evaluate(c,context,state).hasHardViolation())continue;
+                bool ordered=true;
+                for(const auto& sibling:state.accepted_curves)
+                    if(sibling.first!=cc.id && parallelFanHandlesOutOfOrder(c,sibling.second)) {ordered=false;break;}
+                if(!ordered)continue;
+                setConnectivityCurveGeometry(cc,c);validate(cc,input,sdf);state.accepted_curves[cc.id]=c;
+                if(isgProfile())fprintf(stderr,"[FINAL-SINGLE] %s restored natural=%d\n",cc.id.c_str(),&c==&candidates.front());
+                break;
+            }
+        }
+    }
     auto annotate_t0 = std::chrono::steady_clock::now();
     // 所有收口结束后重新计算单条状态；否则早期窄通道 WarnA2 或旧交叉状态会
     // 在几何已替换后继续残留，造成最终输出与当前曲线不一致。
@@ -12690,10 +14800,272 @@ std::vector<ConnectivityCurve> ConnectivityGenerationSession::run(
     for (auto& result : results)
         if (result.curve)
             validate(result, input, sdf);
-    // 最终状态必须与输出审计使用同一业务口径：连接点附近 1.5m 的汇聚不
-    // 计为同簇非端点相交。生成/修复阶段仍使用 kClusterEndpointTol，避免
-    // 候选搜索借最终展示口径放宽。
-    annotateClusterCrossings(results, cluster_solver_, kMidSpanCrossEndpointTol);
+    // 同端点、同道路对、同声明转向族若混用0.4回退和接近上限的交点升阶，
+    // 最终自然参照尝试连续过渡。分支识别只基于输入端点/切向；实际启用还
+    // 要求当前全族保持原自然首选且新旧配对均兼容。没有混用分支、或已经
+    // 被避让修复改写的族保留原首选及搜索起点。
+    // 参照只是候选偏好，后续仍完整验收形态、物理、固定形态与同簇配对。
+    // 诊断开关只在全部求解结束后读取，可用同一二进制对照启用/禁用结果；
+    // trace输出输入控制点及提交成员，用于确认冲突是否早于本阶段出现。
+    const bool trace_ordinary_reference =
+        std::getenv("ISG_TRACE_ORDINARY_REFERENCE") != nullptr;
+    if (trace_ordinary_reference)
+        for (const auto& result : results) {
+            if (!result.curve) continue;
+            fprintf(stderr, "[ORDINARY-REFERENCE-INPUT] %s", result.id.c_str());
+            for (const auto& segment : result.curve->segs)
+                for (const auto& point : segment.ctrl)
+                    fprintf(stderr, " %.17g %.17g", point.x(), point.y());
+            fprintf(stderr, "\n");
+        }
+    if (std::getenv("ISG_DISABLE_ORDINARY_REFERENCE_TRANSITION") == nullptr) {
+        struct ReferenceBranch {
+            bool bounded = false;
+            bool transition_changes = false;
+            BezierCurve natural;
+            BezierCurve smooth;
+        };
+        std::unordered_map<ConnId, ReferenceBranch> branches;
+        std::unordered_map<std::string, std::vector<ConnId>> families;
+        const OrdinaryCurveInitializer initializer;
+        for (const auto& conn : input.connectivities) {
+            if (conn.fixed_shape || preserved_fixed_ids.count(conn.id) ||
+                (conn.turn_type != ConnTurnType::TurnLeft &&
+                 conn.turn_type != ConnTurnType::TurnRight) ||
+                isGeometricUTurnConn(conn, input))
+                continue;
+            const auto entry = scene.view.entryFrame(conn.entry_lane_id);
+            const auto exit_ = scene.view.exitFrame(conn.exit_lane_id);
+            const double chord = (exit_.first - entry.first).norm();
+            if (chord < 1e-8) continue;
+            const auto natural = initializer.buildPreferredSingleCubic(
+                entry.first, entry.second, exit_.first, exit_.second, conn.turn_type);
+            const auto smooth = initializer.buildPreferredSingleCubic(
+                entry.first, entry.second, exit_.first, exit_.second, conn.turn_type, true);
+            if (natural.numSegments() != 1 || smooth.numSegments() != 1) continue;
+            const auto& c = natural.segs.front().ctrl;
+            ReferenceBranch branch;
+            branch.bounded =
+                std::abs((c[1] - c[0]).norm() / chord - 0.4) < 1e-8 &&
+                std::abs((c[3] - c[2]).norm() / chord - 0.4) < 1e-8;
+            branch.transition_changes =
+                (c[1] - smooth.segs.front().ctrl[1]).norm() > 1e-6 ||
+                (c[2] - smooth.segs.front().ctrl[2]).norm() > 1e-6;
+            branch.natural = natural;
+            branch.smooth = smooth;
+            branches[conn.id] = branch;
+            const std::string turn = conn.turn_type == ConnTurnType::TurnLeft ? "L" : "R";
+            families["entry:" + conn.entry_lane_id + "\x1f" + conn.exitGroupId + turn].push_back(conn.id);
+            families["exit:" + conn.exit_lane_id + "\x1f" + conn.enterGroupId + turn].push_back(conn.id);
+        }
+        const auto current_idx = resultIndexById(results);
+        const auto neighbors = constrainedNeighborMap(results, cluster_solver_);
+        std::vector<std::string> family_keys;
+        for (const auto& family : families) family_keys.push_back(family.first);
+        std::sort(family_keys.begin(), family_keys.end());
+        for (const auto& key : family_keys) {
+            const auto& family = *families.find(key);
+            bool has_bounded = false, has_transition = false;
+            for (const auto& id : family.second) {
+                has_bounded = has_bounded || branches.at(id).bounded;
+                has_transition = has_transition || branches.at(id).transition_changes;
+            }
+            if (!has_bounded || !has_transition || family.second.size() < 2) continue;
+            // 仅修正仍处于原始自然形态的无避让族。已被物理/保序修复改写的
+            // 成员仍使用原候选规则，避免把形态偏好带入已有约束搜索闭包。
+            const std::unordered_set<ConnId> ids(family.second.begin(), family.second.end());
+            bool compatible = true;
+            for (const auto& id : family.second) {
+                const auto ri = current_idx.find(id);
+                if (ri == current_idx.end() || !results[ri->second].curve ||
+                    results[ri->second].curve->numSegments() != 1) {
+                    compatible = false;
+                    break;
+                }
+                const auto& current = *results[ri->second].curve;
+                const auto& ref = branches.at(id);
+                for (std::size_t k = 0; k < 4; ++k)
+                    if ((current.segs.front().ctrl[k] - ref.natural.segs.front().ctrl[k]).norm() > 1e-6)
+                        compatible = false;
+                const auto* conn = scene.view.connectivity(id);
+                const auto entry = scene.view.entryFrame(conn->entry_lane_id);
+                const auto exit_ = scene.view.exitFrame(conn->exit_lane_id);
+                if (!compatible ||
+                    !isFinalOrdinaryShapeAcceptable(ref.smooth, entry.first, entry.second,
+                        exit_.first, exit_.second, conn->turn_type) ||
+                    curveSelfIntersectsBusiness(ref.smooth, 0.15) ||
+                    assessCurveRisk(ref.smooth, input, sdf, {}, true).physical()) {
+                    compatible = false;
+                    break;
+                }
+                const auto ni = neighbors.find(id);
+                if (ni == neighbors.end()) continue;
+                for (const auto& other_id : ni->second) {
+                    const auto oi = current_idx.find(other_id);
+                    if (oi == current_idx.end() || !results[oi->second].curve) continue;
+                    const auto& other_current = *results[oi->second].curve;
+                    const auto& other_trial = ids.count(other_id)
+                        ? branches.at(other_id).smooth : other_current;
+                    if (curvesHaveForbiddenSameClusterIntersection(current, other_current, kClusterEndpointTol) ||
+                        curvesHaveForbiddenSameClusterIntersection(ref.smooth, other_trial, kClusterEndpointTol) ||
+                        curvesHaveForbiddenAdherenceForAudit(current, other_current, 0.15, 1e-4) ||
+                        curvesHaveForbiddenAdherenceForAudit(ref.smooth, other_trial, 0.15, 1e-4)) {
+                        compatible = false;
+                        break;
+                    }
+                }
+                if (!compatible) break;
+            }
+            if (compatible) {
+                // 全族新几何已对同一快照完成独立门禁，一次性提交，避免中间态
+                // 对兄弟恢复的干扰；随后最终审计仍对全部约束独立复核。
+                std::vector<CurvePatchEntry> patch;
+                for (const auto& id : family.second)
+                    patch.push_back(CurvePatchEntry{id, branches.at(id).smooth});
+                AtomicCurvePatch().apply(patch, results,
+                    [&](ConnectivityCurve& result, const BezierCurve& candidate) {
+                        setConnectivityCurveGeometry(result, candidate);
+                        validate(result, input, sdf);
+                    });
+                if (trace_ordinary_reference) {
+                    fprintf(stderr, "[ORDINARY-REFERENCE-COMMIT]");
+                    for (const auto& id : family.second) fprintf(stderr, " %s", id.c_str());
+                    fprintf(stderr, "\n");
+                }
+            }
+        }
+    }
+
+    // 最终验收与联合选择严格一致：全量单曲线硬约束、0.15m端点容差、
+    // 真实交叉和精确贴合。不能沿用旧标注的1.5m窗口或掉头直段裁切。
+    GenerationState final_audit_state;
+    for (const auto& result : results)
+        if (result.curve) final_audit_state.accepted_curves[result.id] = *result.curve;
+    // 旧局部顶点链常有4—6段，会在普通形态门禁先被拒绝；端帽/弦旁路点又
+    // 覆盖不到RoadEdge内部弯折走廊。仅为最终仍有真实路缘风险的普通非固定
+    // 曲线补一次有限救援。全图最多审2880个内部折点候选，不引入世界坐标网格。
+    // 先复查单段，后试两段；只提交通过当前整图全部硬约束且保序的零冲突项。
+    std::size_t bend_repair_trials = 0;
+    constexpr std::size_t kMaxFinalBendRepairTrials = 2880;
+    for (auto& result : results) {
+        if (bend_repair_trials >= kMaxFinalBendRepairTrials) break;
+        const auto* conn = scene.view.connectivity(result.id);
+        if (!conn || !result.curve || result.status != CurveStatus::Infeasible ||
+            conn->fixed_shape || preserved_fixed_ids.count(result.id) ||
+            isGeometricUTurnConn(*conn, input)) continue;
+        auto context = CurveGenerationContextBuilder().build(scene, *conn,
+            direction_cfg_.uturn_alignment_scope, &cluster_solver_);
+        context.profile.samples = 256;
+        context.profile.check_g1 = true;
+        context.profile.check_ordinary_shape = true;
+        context.profile.check_ordinary_min_segments = false;
+        context.profile.check_cluster = true;
+        context.profile.allow_structural_cross = true;
+        context.profile.cluster_endpoint_tolerance = kStrictSameClusterEndpointTol;
+        context.profile.road_edge_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+        const auto current_report = ConstraintEvaluator().evaluate(*result.curve, context, final_audit_state);
+        const bool road_edge_risk = std::any_of(current_report.results.begin(), current_report.results.end(),
+            [](const ConstraintResult& r) {
+                return r.state == ConstraintState::Violated &&
+                    (r.id == "physical.boundary" || r.id == "physical.road_edge_clearance");
+            });
+        if (!road_edge_risk) continue;
+        const auto accept = [&](const BezierCurve& candidate) {
+            // 先拒绝非法形态，避免为旧顶点链重复做昂贵的完整物理审计。
+            if (evaluateOrdinaryShape(candidate, context, final_audit_state).state == ConstraintState::Violated ||
+                ConstraintEvaluator().evaluate(candidate, context, final_audit_state).hasHardViolation()) return false;
+            for (const auto& pair : cluster_solver_.pairs()) {
+                const ConnId other = pair.id_a == result.id ? pair.id_b :
+                    (pair.id_b == result.id ? pair.id_a : ConnId());
+                const auto it = final_audit_state.accepted_curves.find(other);
+                if (!other.empty() && it != final_audit_state.accepted_curves.end() &&
+                    parallelFanHandlesOutOfOrder(candidate, it->second)) return false;
+            }
+            // 少段必要性只对已通过物理/形态/配对的候选复核，不在每个失败候选上
+            // 重复扫描36项单段域；最终公共审计仍再次开启同一表达门禁。
+            auto final_context = context;
+            final_context.profile.check_ordinary_min_segments = true;
+            if (ConstraintEvaluator().evaluate(candidate, final_context, final_audit_state).hasHardViolation()) return false;
+            setConnectivityCurveGeometry(result, candidate);
+            validate(result, input, sdf);
+            final_audit_state.accepted_curves[result.id] = candidate;
+            if (isgProfile()) fprintf(stderr, "[FINAL-ROAD-BEND] %s segments=%d trials=%zu\n",
+                result.id.c_str(), candidate.numSegments(), bend_repair_trials);
+            return true;
+        };
+        const auto& e = context.entry;
+        const auto& x = context.exit;
+        bool repaired = accept(OrdinaryCurveInitializer().buildPreferredSingleCubic(
+            e.first, e.second, x.first, x.second, conn->turn_type));
+        const auto bounds = ordinarySingleCubicHandleBounds(
+            e.first, e.second, x.first, x.second, true, conn->turn_type);
+        for (double f0 : {0.20, 1./3, 0.50, 2./3, 0.80, 1.0}) {
+            if (repaired) break;
+            for (double f1 : {0.20, 1./3, 0.50, 2./3, 0.80, 1.0}) {
+                BezierCurve single; BezierSegment segment;
+                segment.ctrl = {{e.first, e.first + bounds.start_dir * std::max(bounds.start_min, bounds.start_max*f0),
+                    x.first - bounds.end_dir * std::max(bounds.end_min, bounds.end_max*f1), x.first}};
+                single.segs.push_back(segment);
+                if (accept(single)) { repaired = true; break; }
+            }
+        }
+        if (repaired) continue;
+        // 单边判定只选择需要扩充候选的路缘，不替代完整输入级审计或中心侧语义。
+        for (const auto& boundary : input.boundaries) {
+            if (boundary.type != Boundary::Type::RoadEdge ||
+                bend_repair_trials >= kMaxFinalBendRepairTrials) continue;
+            const std::vector<Boundary> edge{boundary};
+            const auto safety = curveBoundarySafety(*result.curve, edge, boundarySafetyCenter(input), 256);
+            const auto clearance = measureCurveRoadEdgeClearanceForAudit(*result.curve, edge,
+                Boundary::Type::RoadEdge, context.profile.road_edge_clearance, 512, kConnectionPointTolerance);
+            if (!safety.intersects && !safety.outside_road_edge &&
+                roadEdgeClearanceDeficit(clearance, context.profile.road_edge_clearance) <= kRoadEdgeClearanceRoundingTol) continue;
+            for (const auto& candidate : buildRoadEdgeBendCandidates(boundary,
+                    e.first, e.second, x.first, x.second, context.profile.road_edge_clearance)) {
+                if (bend_repair_trials >= kMaxFinalBendRepairTrials) break;
+                ++bend_repair_trials;
+                if (accept(candidate)) { repaired = true; break; }
+            }
+            if (repaired) break;
+        }
+    }
+    for (auto& result : results) {
+        if (!result.curve) continue;
+        const auto* conn = scene.view.connectivity(result.id);
+        if (!conn) continue;
+        auto context = CurveGenerationContextBuilder().build(scene, *conn,
+            direction_cfg_.uturn_alignment_scope, &cluster_solver_);
+        context.profile.samples = 128;
+        context.profile.enforce_fence = !input.area.geometry.outer.empty();
+        context.profile.check_g1 = !preserved_fixed_ids.count(result.id);
+        context.profile.check_ordinary_shape = !conn->fixed_shape &&
+            !context.uturn_family.geometric_uturn;
+        context.profile.check_uturn_shape = context.uturn_family.geometric_uturn;
+        context.profile.check_crosswalk = context.uturn_family.geometric_uturn;
+        context.profile.check_cluster = false;
+        context.profile.road_edge_clearance = roadEdgeAvoidanceClearanceForMode(input.mode);
+        FinalCurveAuditor().applyHardReport(ConstraintEvaluator().evaluate(
+            *result.curve, context, final_audit_state), result);
+    }
+    auto final_pairs = cluster_solver_.pairs();
+    // 结构性交叉只允许横穿，不允许重叠；障碍邻近也不再把真实冲突降为豁免。
+    for (auto& pair : final_pairs) pair.exempt = CrossExemption::None;
+    const auto findings = FinalPairAuditor().audit(final_pairs, results,
+        [&](const CurvePair& pair, const BezierCurve& a, const BezierCurve& b,
+            Vec2d& location) {
+            const bool structural = cluster_solver_.exemptionOf(pair.id_a, pair.id_b) ==
+                CrossExemption::StructuralCross;
+            const bool conflict = parallelFanHandlesOutOfOrder(a,b) || (!structural && curvesIntersectBusiness(
+                    a, b, kStrictSameClusterEndpointTol)) ||
+                curvesHaveForbiddenAdherenceForAudit(a, b,
+                    kStrictSameClusterEndpointTol, 1e-4);
+            if (conflict) {
+                const auto crossings = curveCrossings(a, b, 0.05);
+                location = crossings.empty() ? a.startPt() : crossings.front();
+            }
+            return conflict;
+        });
+    FinalPairAuditor().apply(findings, results);
     if (isgProfile()) {
         fprintf(stderr, "[ISG_PROFILE] annotate stage %.3f ms\n",
                 std::chrono::duration<double, std::milli>(

@@ -4,12 +4,11 @@
 
 #include "toolkits.h"
 #include "preprocessing/uturn_family_builder.h"
+#include "nonmotor/nonmotor_utils.h"
 #include "utils.h"
 #include <algorithm>
 #include <limits>
 #include <unordered_set>
-
-#include "nonmotor/nonmotor_utils.h"
 
 namespace isg {
 
@@ -390,30 +389,30 @@ namespace isg {
     //
     // 分流判据（GenNonmotorClassStategys）：
     //   机动逻辑：
-    //     A. 所有机动车道（lane_type==MotorLane）
-    //     B. 右转非机动车道（追加 0.9m 净距约束在生成时处理）
+    //     A. 所有机动车道（motor_lane==MotorLane）
+    //     B. 右转非机动车道：右侧途经其他组时走非机动，不要求任一端提右；
+    //        右侧无组（含有提右端）或无法定位时走机动，生成阶段继续执行原有空间约束。
     //     C. 直行非机动：
-    //        C1. 进或出只有一个是非机动车道
-    //        C2. 右侧进入组≥2 OR 退出组≥2（右侧 = 进出组最右侧连线右侧，Q1）
+    //        外围优先：两端非机动、任一端均非提右且右侧无任何进/出组时走机动，其形态参与骨干补缝
+    //        C0. 其余直行任一端为提右非机动车道时优先走非机动，不受C1～C5限制
+    //        C1. 其余直行：任一端不是非机动车道
+    //        C2. 右侧组数门槛当前屏蔽；右侧组统一按路口周边逆时针开区间统计
     //        C3. 无安全岛
-    //        C4. 安全岛距进入端点 > island_max_dist（Q4，默认20m）
+    //        C4. 安全岛距进入端点 > island_max_dist（Q4，默认40m）
     //        C5. 安全岛不可穿（穿行通道内点到RoadEdge < 0.9m）
     //     D. 左转非机动：
     //        D1. 进入组仅2车道（1机+1非机）且路口机动车道往返总数≤2（特殊情况F）
-    //        D2. 进入机动，退出非机动，非提右车道（G）
     //        D3. 其他左转（进入非机动但安全岛不可穿时）
     //     E. 掉头非机动：路口无安全岛 且 进入机动退出非机动（H）
     //
-    //   非机动逻辑（其余非机动连通，交由 NonMotorConnectivityGenerator 处理）
+    //   非机动候选包括进入机动、退出非机动、非提右的普通左转（G）。
+    //   直行/左转候选由顶层先作严格骨干预检，成功后交给非机动生成器，失败才回退机动。
     // ─────────────────────────────────────────────────────────────────────────
     IntersectionInput ConnectivityMotorLogicFilter(const IntersectionInput& raw_input, bool is_motorlogic) {
         IntersectionInput input = raw_input;
 
         // 安全岛相关工具（用于直行/左转/掉头分流判断）
-        static constexpr double kIslandMaxDist = 20.0;
-        const bool has_lane_nonmotor = std::any_of(
-            input.lanes.begin(), input.lanes.end(),
-            [](const Lane& lane) { return !lane.motoway; });
+        static constexpr double kIslandMaxDist = 40.0;
         // TODO: 如何判断安全岛是否可穿（进入方向）
         auto islandPassable = [&](
             const SafetyIsland* si, const Vec2d& entry_dir, double clearance) -> bool {
@@ -424,30 +423,38 @@ namespace isg {
         // 是否按机动车道处理逻辑
         auto isMotorProcess = [&](const Connectivity& conn) -> bool {
             // A. 所有机动车道
-            if (conn.lane_type == MotorLaneType::MotorLane) return true;
+            if (conn.motor_lane == MotorLaneType::MotorLane) return true;
 
-            // 这些输入的车道对象缺少非机动车标记，非机动车连通的进入侧
-            // 以 Connectivity.lane_type 作为声明；退出侧仍按车道元数据判断，
-            // 以保持“单端非机动直行/右转按机动逻辑”的既有分流规则。
+            // 连通声明负责机非初筛；进入/退出属性仍由对应车道元数据确定。
             bool entry_is_nonmotor = isNonMotorLane(conn.entry_lane_id, input);
             bool exit_is_nonmotor  = isNonMotorLane(conn.exit_lane_id, input);
             Vec2d entry_pt  = input.entryPtDir(conn.entry_lane_id).first;
             Vec2d entry_dir = input.entryPtDir(conn.entry_lane_id).second;
 
-            // B. 右转非机动：全部按机动逻辑处理（追加 0.9m 净距约束在生成时注入）
-            if (conn.turn_type == ConnTurnType::TurnRight) return true;
+            // B. 按路口周边顺序识别真实右侧途经组，有组即沿非机动骨干挂接，不再要求提右。
+            // 无组且任一端提右仍走机动；无组无提右及无法定位时保留机动处理，不能猜测空旷准入。
+            if (conn.turn_type == ConnTurnType::TurnRight) {
+                const auto traversal = rightSideGroupTraversal(conn, input);
+                return !traversal.valid || traversal.groups.empty();
+            }
 
             // ── 直行非机动 ──────────────────────────────────────────────────
             if (conn.turn_type == ConnTurnType::Straight) {
-                // C1. 进或出只有一个是非机动车道
+                // 非提右外围直行先按机动生成，其有效段供骨干补缝；提右仍沿用C0及原安全岛规则。
+                if (usesMotorStraightBackboneGap(conn,input)) return true;
+                // C0. 任一端同时满足非机动属性和CON_NUM>0提右标记，即按非机动骨干挂接；
+                // 两个条件必须落在同一车道，不把机动端的提右标记借给另一端。
+                if ((entry_is_nonmotor && isYieldRightLane(conn.entry_lane_id, input)) ||
+                    (exit_is_nonmotor && isYieldRightLane(conn.exit_lane_id, input))) return false;
+                // C1. 无上述优先条件时，任一端不是非机动车道仍按机动处理。
                 if (!entry_is_nonmotor || !exit_is_nonmotor) return true;
-                // C2. 右侧进入组≥2 OR 退出组≥2
-                if (countRightSideGroups(conn, GroupRole::Entry, input) >= 2) return true;
-                if (countRightSideGroups(conn, GroupRole::Exit,  input) >= 2) return true;
+                // C2. 右侧进入组≥2 OR 退出组≥2，此条件暂且屏蔽
+                // if (countRightSideGroups(conn, GroupRole::Entry, input) >= 2) return true;
+                // if (countRightSideGroups(conn, GroupRole::Exit,  input) >= 2) return true;
                 // C3. 无安全岛
                 const SafetyIsland* si = findNearestSafetyIsland(entry_pt, input.safety_islands);
                 if (!si) return true;
-                // C4. 安全岛距进入端点 > 20m
+                // C4. 安全岛距进入端点超过当前40m门槛
                 if (distIslandBoundaryToPoint(*si, entry_pt) > kIslandMaxDist) return true;
                 // C5. 安全岛不可穿
                 if (!islandPassable(si, entry_dir, 0.9)) return true;
@@ -466,9 +473,10 @@ namespace isg {
                     countMotorLanesTotalIntersection(input) <= 2)
                     return true;
 
-                // D2. 进入机动，退出非机动，非提右车道 → 机动（G）
+                // D2/G. 进入机动、退出非机动、非提右：先参加顶层严格骨干预检。
+                // 初筛不能据混合端部属性直接走机动；预检失败时由顶层唯一回退生成。
                 if (!entry_is_nonmotor && exit_is_nonmotor && !yield_right)
-                    return true;
+                    return false;
 
                 // 进入非机动，非提右车道 → J. 非机动L型
                 if (entry_is_nonmotor && !yield_right) return false;
@@ -529,21 +537,6 @@ namespace isg {
                     return is_motorlogic ? !motor : motor;
                 }),
             conns_ref.end());
-
-        // // 部分真实数据将非机动车属性写在 Connectivity.lane_type，但所有 Lane.motoway
-        // // 都被默认写成 true。若方向规则因此把全部显式非机动连通分到机动车逻辑，
-        // // 非机动专用流程会静默丢失整组数据；仅在没有任何可用非机动车道元数据且
-        // // 非机动结果完全为空时，保留这些显式声明作为兼容回退。存在正常非机动车道
-        // // 或已有可分流结果时不触发，避免改变常规直行/右转分流规则。
-        // if (!is_motorlogic && conns_ref.empty()) {
-        //     if (!has_lane_nonmotor) {
-        //         for (const Connectivity& connection : raw_input.connectivities) {
-        //             if (connection.lane_type == MotorLaneType::NonMotorLane)
-        //                 conns_ref.push_back(connection);
-        //         }
-        //     }
-        // }
-
         return input;
     };
 };

@@ -456,20 +456,30 @@ bool curvesIntersectBusinessOutsideBalls(const BezierCurve& a,
 }
 
 bool curveSelfIntersectsBusiness(const BezierCurve& c, double ep) {
-    // 性能优化: 采样从80降至40 (O(N²) → 减少4倍)
-    auto pts = c.sample(40);
-    if (pts.size() < 4)
-        return false;
-    for (int i = 0; i + 1 < (int)pts.size(); ++i) {
-        for (int j = i + 2; j + 1 < (int)pts.size(); ++j) {
-            if (i == 0 && j + 1 == (int)pts.size() - 1)
-                continue;
+    // 保留原40点参数采样、配对顺序、共线容差与端点豁免。宽候选域中
+    // 多数非相邻线段包围盒分离，预计算保守包围盒后可跳过必不相交项。
+    // segmentsIntersect的平行分支允许叉积1e-9、参数1e-9和分母1e-12：
+    // 每段余量覆盖(1e-9+1e-12)/长度及1e-9*长度，不能用严格盒漏掉近接触。
+    const auto pts = c.sample(40);
+    if (pts.size() < 4) return false;
+    std::vector<BoundingBox2d> boxes(pts.size() - 1);
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+        boxes[i].expand(pts[i]); boxes[i].expand(pts[i + 1]);
+        const double length = (pts[i + 1] - pts[i]).norm();
+        const double margin = length > 1e-12
+            ? 1e-7 + 1.001e-9 / length + 1e-9 * length : 1.0;
+        boxes[i].min_pt.array() -= margin;
+        boxes[i].max_pt.array() += margin;
+    }
+    for (int i = 0; i + 1 < static_cast<int>(pts.size()); ++i) {
+        for (int j = i + 2; j + 1 < static_cast<int>(pts.size()); ++j) {
+            if ((i == 0 && j + 1 == static_cast<int>(pts.size()) - 1) ||
+                !boxes[i].intersects(boxes[j])) continue;
             Vec2d isect;
             if (!segmentsIntersect(pts[i], pts[i + 1], pts[j], pts[j + 1], &isect))
                 continue;
-            double d0 = std::min((isect - pts.front()).norm(), (isect - pts.back()).norm());
-            if (d0 <= ep)
-                continue;
+            const double d0 = std::min((isect - pts.front()).norm(), (isect - pts.back()).norm());
+            if (d0 <= ep) continue;
             return true;
         }
     }
@@ -526,7 +536,7 @@ void applyChordProjectionBudget(double a, double b, double chord_len,
 OrdinarySingleCubicHandleBounds makeOrdinarySingleCubicHandleBounds(
     const Vec2d& p0, const Vec2d& start_tan,
     const Vec2d& p1, const Vec2d& end_tan,
-    bool cap_at_direction_intersection) {
+    bool cap_at_direction_intersection, ConnTurnType declared_turn) {
     OrdinarySingleCubicHandleBounds bounds;
     Vec2d chord = p1 - p0;
     double chord_len = chord.norm();
@@ -541,7 +551,8 @@ OrdinarySingleCubicHandleBounds makeOrdinarySingleCubicHandleBounds(
     bounds.has_chord_budget = chordProjectionCoeffs(
         p0, bounds.start_dir, p1, bounds.end_dir, &bounds.start_chord_proj,
         &bounds.end_chord_proj, &bounds.chord_len);
-    if (!cap_at_direction_intersection || chord_len < 1e-8)
+    if (!cap_at_direction_intersection || chord_len < 1e-8 ||
+        declared_turn == ConnTurnType::Straight)
         return bounds;
 
     // 直行不使用方向交点上限；普通左右转使用首/尾方向射线的前向交点
@@ -578,9 +589,9 @@ static double startHandleStation(
 OrdinarySingleCubicHandleBounds ordinarySingleCubicHandleBounds(
     const Vec2d& p0, const Vec2d& start_tan,
     const Vec2d& p1, const Vec2d& end_tan,
-    bool cap_at_direction_intersection) {
+    bool cap_at_direction_intersection, ConnTurnType declared_turn) {
     return makeOrdinarySingleCubicHandleBounds(
-        p0, start_tan, p1, end_tan, cap_at_direction_intersection);
+        p0, start_tan, p1, end_tan, cap_at_direction_intersection, declared_turn);
 }
 
 bool cubicControlPolygonMonotone(const BezierSegment& segment, double tol) {
@@ -624,12 +635,12 @@ double curveChordBudgetOvershoot(const BezierCurve& curve) {
 void constrainOrdinarySingleCubicControls(
     BezierCurve& curve, const Vec2d& p0, const Vec2d& start_tan,
     const Vec2d& p1, const Vec2d& end_tan,
-    bool cap_at_direction_intersection) {
+    bool cap_at_direction_intersection, ConnTurnType declared_turn) {
     if (curve.numSegments() != 1)
         return;
 
     const OrdinarySingleCubicHandleBounds bounds = ordinarySingleCubicHandleBounds(
-        p0, start_tan, p1, end_tan, cap_at_direction_intersection);
+        p0, start_tan, p1, end_tan, cap_at_direction_intersection, declared_turn);
     BezierSegment& seg = curve.segs.front();
     seg.ctrl[0] = p0;
     seg.ctrl[3] = p1;
@@ -651,12 +662,12 @@ void constrainOrdinarySingleCubicControls(
 bool ordinarySingleCubicControlsValid(
     const BezierCurve& curve, const Vec2d& p0, const Vec2d& start_tan,
     const Vec2d& p1, const Vec2d& end_tan, double tol,
-    bool cap_at_direction_intersection) {
+    bool cap_at_direction_intersection, ConnTurnType declared_turn) {
     if (curve.numSegments() != 1)
         return true;
 
     const OrdinarySingleCubicHandleBounds bounds = ordinarySingleCubicHandleBounds(
-        p0, start_tan, p1, end_tan, cap_at_direction_intersection);
+        p0, start_tan, p1, end_tan, cap_at_direction_intersection, declared_turn);
     const BezierSegment& seg = curve.segs.front();
     if ((seg.ctrl[0] - p0).norm() > tol || (seg.ctrl[3] - p1).norm() > tol)
         return false;
@@ -860,20 +871,26 @@ namespace {
 
 // arc/chord 下限的公共口径：documented 是需求按 90° 折算出来的业务常数，
 // 它只作上界；真正的阈值是"同转角圆弧比例的固定百分比"，两者取小。
+// 近直行的弧长增量按转角平方趋零，不能再用固定 0.5% 地板逼出额外鼓包。
 double arcChordFloorWithCap(double turn_angle_rad, double chord_len,
                             double documented) {
-    constexpr double kAbsoluteFloor = 1.005;
     const double theta = std::abs(turn_angle_rad);
-    if (!std::isfinite(theta) || theta < 1e-6)
-        return kAbsoluteFloor;
+    if (!std::isfinite(theta))
+        return 1.005;
+    if (theta < 1e-6)
+        return 1.0;
     // 同转角圆弧的 arc/chord = θ / (2 sin(θ/2))。θ >= π 时（几何掉头）该式
     // 退化，掉头由 evaluateUTurnShape 单独裁定，这里按 π 截断即可。
     const double clamped = std::min(theta, M_PI - 1e-9);
     const double ideal = clamped / (2.0 * std::sin(0.5 * clamped));
+    // 90°及以上保留原 1.005 地板；浅转按 θ² 缩小。约14°直行偏角
+    // 对应约1.00012，允许满足 G1 和物理避让的1.002单段，而不强迫绕弯。
+    const double angle_fraction = std::min(1.0, clamped / (0.5 * M_PI));
+    const double floor = 1.0 + 0.005 * angle_fraction * angle_fraction;
     // 长弦取圆弧的 97%、短弦取 93%：θ=90° 时分别还原 1.08 / 1.03 这两个
     // 需求写明的"长距离/短距离"数字。
     const double fraction = chord_len < 12.0 ? 0.93 : 0.97;
-    return std::max(kAbsoluteFloor, std::min(documented, fraction * ideal));
+    return std::max(floor, std::min(documented, fraction * ideal));
 }
 
 }  // namespace
@@ -881,6 +898,30 @@ double arcChordFloorWithCap(double turn_angle_rad, double chord_len,
 double ordinaryTurnArcChordFloor(double turn_angle_rad, double chord_len) {
     return arcChordFloorWithCap(turn_angle_rad, chord_len,
                                 chord_len < 12.0 ? 1.02 : 1.06);
+}
+
+double ordinaryCurveArcChordFloor(const BezierCurve& curve, double chord_len) {
+    const double angle_floor = ordinaryTurnArcChordFloor(
+        curveEndpointTurnAngle(curve), chord_len);
+    if (curve.numSegments() != 1 || chord_len < 1e-6)
+        return angle_floor;
+    const auto bounds = ordinarySingleCubicHandleBounds(
+        curve.startPt(), curve.startTan(), curve.endPt(), curve.endTan(), true);
+    if (!bounds.has_direction_intersection)
+        return angle_floor;
+    // P0-I-P3 的二次Bezier升阶，再按弦长有效上限收缩把手，两个
+    // 控制点仍分别位于要求的方向线段内。非对称端点不能套等半径圆弧的弧长比例，否则短侧
+    // 把手已到交点，合法单拱仍会因“过平”被迫拆段。
+    BezierSegment reference;
+    reference.ctrl = {{curve.startPt(),
+        curve.startPt() + (2.0 / 3.0) *
+            bounds.start_max * bounds.start_dir,
+        curve.endPt() - (2.0 / 3.0) *
+            bounds.end_max * bounds.end_dir,
+        curve.endPt()}};
+    const double reference_excess = std::max(
+        0.0, reference.arcLength(40) / chord_len - 1.0);
+    return std::min(angle_floor, 1.0 + 0.97 * reference_excess);
 }
 
 double ordinaryTurnArcChordRestoreFloor(double turn_angle_rad,

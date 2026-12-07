@@ -2,6 +2,7 @@
 #include "nonmotor/nonmotor_utils.h"
 #include "nonmotor/nonmotor_corner_rounding.h"
 #include "nonmotor/nonmotor_surface_constraints.h"
+#include "nonmotor/nonmotor_point_thinning.h"
 #include "utils.h"
 #include "curve/curve_utils.h"
 #include "constraints/fence_check.h"
@@ -113,11 +114,16 @@ bool lineSegmentIntersection(const Vec2d& origin, const Vec2d& direction,
                              const Vec3d& a, const Vec3d& b,
                              Vec3d* point, double* t_out,
                              double* line_station_out = nullptr) {
-    const Vec2d d = direction.norm() > EPS ? direction.normalized() : Vec2d(1, 0);
+    if (!origin.allFinite() || !direction.allFinite() || direction.norm() <= EPS) return false;
+    const Vec2d d = direction.normalized();
     const Vec2d s = b.xy() - a.xy();
     const double denominator = cross2d(d, s);
-    if (std::abs(denominator) <= 1e-10) return false;
-    const double u = cross2d(a.xy() - origin, d) / denominator;
+    // 共线重合也是真实交集，取有限段上距射线起点最近的点；平行错位仍不算命中。
+    if (s.squaredNorm() <= 1e-16) return false;
+    const bool parallel = std::abs(denominator) <= 1e-10;
+    if (parallel && std::abs(cross2d(a.xy() - origin, d)) > 1e-8) return false;
+    const double u = parallel ? clamp01((origin - a.xy()).dot(s) / s.squaredNorm())
+                              : cross2d(a.xy() - origin, d) / denominator;
     if (u < -1e-9 || u > 1.0 + 1e-9) return false;
     const double clamped = clamp01(u);
     const Vec3d result = lerp3(a, b, clamped);
@@ -130,7 +136,8 @@ bool lineSegmentIntersection(const Vec2d& origin, const Vec2d& direction,
 // 沿传入方向的延长射线寻找原始最近骨干交点；退出车道传入反向切向。
 // 此方向约束用于截取原始骨干路径，交点在后续布局中参与偏移，最终仅车道端点固定。
 Attachment attachToBackbone(const NonMotorBackbone& backbone, const Vec2d& point,
-                            const Vec2d& direction, bool require_forward) {
+                            const Vec2d& direction, bool require_forward,
+                            bool allow_projection = true) {
     Attachment best;
     const std::vector<SegmentRef> ring = ringSegments(backbone);
     const std::vector<BranchSegment> branches = branchSegments(backbone);
@@ -173,7 +180,7 @@ Attachment attachToBackbone(const NonMotorBackbone& backbone, const Vec2d& point
 
     // If no exact intersection exists, retain a bounded projection fallback so
     // malformed or parallel inputs still produce a deterministic path.
-    if (!std::isfinite(best.distance)) {
+    if (!std::isfinite(best.distance) && allow_projection) {
         for (const BranchSegment& segment : branches) {
             double t = 0.0;
             double station = 0.0;
@@ -234,15 +241,15 @@ RingPathResult ringPathDirected(const NonMotorBackbone& backbone, const Attachme
         const bool reaches_target = edge == to.ring_segment &&
             (step_direction > 0 ? to.t >= t - 1e-9 : to.t <= t + 1e-9);
         if (reaches_target) {
-            result.points.push_back(to.point);
+            appendUnique(result.points, to.point);
             return result;
         }
         if (step_direction > 0) {
-            result.points.push_back(ring[edge].b);
+            appendUnique(result.points, ring[edge].b);
             edge = (edge + 1) % n;
             t = 0.0;
         } else {
-            result.points.push_back(ring[edge].a);
+            appendUnique(result.points, ring[edge].a);
             edge = (edge + n - 1) % n;
             t = 1.0;
         }
@@ -512,6 +519,110 @@ RingPathResult backbonePath(const NonMotorBackbone& backbone, const Attachment& 
                ? clockwise : counter_clockwise;
 }
 
+// 无主环时，以骨干节点中心为绕行中心判定整条边的角度增量，
+// 不把输入from/to或点列顺序误当成逆时针方向；径向边允许双向接入。
+Vec2d openBackboneCenter(const NonMotorBackbone& backbone) {
+    Vec2d center = Vec2d::Zero();
+    if (!backbone.nodes.empty()) {
+        for (const auto& node : backbone.nodes) center += node.point.xy();
+        return center / static_cast<double>(backbone.nodes.size());
+    }
+    BoundingBox2d bounds;
+    for (const auto& edge : backbone.edges)
+        for (const auto& point : edge.geometry.points) bounds.expand(point);
+    return backbone.edges.empty() ? center : (bounds.min_pt + bounds.max_pt) * 0.5;
+}
+
+double openBackboneEdgeSweep(const NonMotorBackboneEdge& edge, const Vec2d& center) {
+    double sweep = 0.0;
+    for (size_t i = 1; i < edge.geometry.points.size(); ++i) {
+        const Vec2d a = edge.geometry.points[i - 1].xy() - center;
+        const Vec2d b = edge.geometry.points[i].xy() - center;
+        sweep += std::atan2(cross2d(a, b), a.dot(b));
+    }
+    return sweep;
+}
+
+// 开链在真实节点间做一次最短路：直行/左转沿逆时针，掉头允许双向取较短路径。
+// 只连接拓扑及坐标同时连续的边，保留全部内部形态点；不会跨缺口补直线，也不枚举全局路线。
+RingPathResult openBackbonePath(const NonMotorBackbone& backbone,
+                               const Attachment& from, const Attachment& to, bool bidirectional) {
+    if (!backbone.ring_geometry.points.empty()) return backbonePath(backbone, from, to, bidirectional);
+    if (from.backbone_edge >= backbone.edges.size() || to.backbone_edge >= backbone.edges.size())
+        return {};
+    struct Arc { size_t to; double length; };
+    std::vector<Vec3d> points;
+    std::vector<std::vector<Arc>> graph;
+    std::map<std::string, size_t> nodes;
+    const auto addPoint = [&](const Vec3d& point) {
+        points.push_back(point); graph.emplace_back(); return points.size() - 1;
+    };
+    const auto endpoint = [&](const std::string& id, const Vec3d& point) {
+        const auto found = nodes.find(id);
+        if (!id.empty() && found != nodes.end() &&
+            (points[found->second].xy() - point.xy()).norm() <= 1e-6)
+            return found->second;
+        const size_t index = addPoint(point);
+        if (!id.empty() && found == nodes.end()) nodes[id] = index;
+        return index;
+    };
+    const size_t source = addPoint(from.point), target = addPoint(to.point);
+    const Vec2d center = openBackboneCenter(backbone);
+    for (size_t e = 0; e < backbone.edges.size(); ++e) {
+        const auto& edge = backbone.edges[e];
+        const auto& geometry = edge.geometry.points;
+        if (geometry.size() < 2) continue;
+        std::vector<std::pair<double, size_t>> ordered;
+        for (size_t i = 0; i < geometry.size(); ++i) {
+            const size_t index = i == 0 ? endpoint(edge.from, geometry[i]) :
+                (i + 1 == geometry.size() ? endpoint(edge.to, geometry[i]) : addPoint(geometry[i]));
+            ordered.emplace_back(static_cast<double>(i), index);
+        }
+        if (from.backbone_edge == e) ordered.emplace_back(from.geometry_segment + from.t, source);
+        if (to.backbone_edge == e) ordered.emplace_back(to.geometry_segment + to.t, target);
+        std::sort(ordered.begin(), ordered.end());
+        const double sweep = openBackboneEdgeSweep(edge, center);
+        for (size_t i = 1; i < ordered.size(); ++i) {
+            const size_t a = ordered[i - 1].second, b = ordered[i].second;
+            const double length = (points[a].xy() - points[b].xy()).norm();
+            if (bidirectional || sweep >= -1e-9 || length <= 1e-8) graph[a].push_back({b, length});
+            if (bidirectional || sweep <= 1e-9 || length <= 1e-8) graph[b].push_back({a, length});
+        }
+    }
+    std::vector<double> distances(points.size(), std::numeric_limits<double>::infinity());
+    std::vector<size_t> parents(points.size(), kInvalidIndex);
+    typedef std::pair<double, size_t> QueueEntry;
+    std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> pending;
+    distances[source] = 0.0; pending.push({0.0, source});
+    while (!pending.empty()) {
+        const auto current = pending.top(); pending.pop();
+        if (current.first > distances[current.second] + 1e-9) continue;
+        if (current.second == target) break;
+        for (const auto& arc : graph[current.second]) {
+            const double distance = current.first + arc.length;
+            if (distance + 1e-9 >= distances[arc.to]) continue;
+            distances[arc.to] = distance; parents[arc.to] = current.second;
+            pending.push({distance, arc.to});
+        }
+    }
+    if (!std::isfinite(distances[target])) return {};
+    std::vector<size_t> reverse_path;
+    for (size_t node = target; node != kInvalidIndex; node = parents[node]) {
+        reverse_path.push_back(node);
+        if (node == source) break;
+    }
+    RingPathResult result;
+    for (auto it = reverse_path.rbegin(); it != reverse_path.rend(); ++it)
+        appendUnique(result.points, points[*it]);
+    return result;
+}
+
+// 保留普通直行/左转及严格预检的原有逆时针截取语义。
+RingPathResult counterClockwiseBackbonePath(const NonMotorBackbone& backbone,
+                                           const Attachment& from, const Attachment& to) {
+    return openBackbonePath(backbone,from,to,false);
+}
+
 void appendUnique(std::vector<Vec3d>& points, const Vec3d& point) {
     if (points.empty() || (points.back().xy() - point.xy()).norm() > 1e-7) points.push_back(point);
 }
@@ -725,9 +836,23 @@ bool pathHitsBoundary(const LineString2d& path, const std::vector<Boundary>& bou
 double minimumPolylineDistance(const LineString2d& first, const LineString2d& second) {
     double result = std::numeric_limits<double>::infinity();
     if (first.points.empty() || second.points.size() < 2) return result;
-    for (size_t i = 1; i < first.points.size(); ++i)
-        for (size_t j = 1; j < second.points.size(); ++j)
-            result = std::min(result, segmentDistance(first.points[i - 1], first.points[i], second.points[j - 1], second.points[j]));
+    // 包围盒间距是线段间距的下界；下界不优于当前最小值时无需精算，
+    // 保持全局最小距离的原始语义，不能以采样点距离或阈值截断替代。
+    for (size_t i = 1; i < first.points.size(); ++i) {
+        const auto& a = first.points[i - 1]; const auto& b = first.points[i];
+        const double minx = std::min(a.x(), b.x()), maxx = std::max(a.x(), b.x());
+        const double miny = std::min(a.y(), b.y()), maxy = std::max(a.y(), b.y());
+        for (size_t j = 1; j < second.points.size(); ++j) {
+            const auto& c = second.points[j - 1]; const auto& d = second.points[j];
+            const double dx = std::max(0.0, std::max(minx - std::max(c.x(), d.x()),
+                std::min(c.x(), d.x()) - maxx));
+            const double dy = std::max(0.0, std::max(miny - std::max(c.y(), d.y()),
+                std::min(c.y(), d.y()) - maxy));
+            if (dx * dx + dy * dy >= result * result) continue;
+            result = std::min(result, segmentDistance(a, b, c, d));
+            if (result == 0.0) return result;
+        }
+    }
     return result;
 }
 
@@ -748,13 +873,166 @@ double minimumRoadEdgeDistance(const LineString2d& path, const std::vector<Bound
 
 }  // namespace
 
+namespace {
+
+bool segmentSupportedByBackbone(const Vec3d& a, const Vec3d& b,
+                                const NonMotorBackbone& backbone) {
+    const auto supported = [&](const Vec3d& first, const Vec3d& last) {
+        const Vec2d delta = last.xy() - first.xy();
+        const double length2 = delta.squaredNorm();
+        if (length2 < 1e-16) return false;
+        const double ta = (a.xy() - first.xy()).dot(delta) / length2;
+        const double tb = (b.xy() - first.xy()).dot(delta) / length2;
+        const double tolerance = 1e-6 / std::sqrt(length2);
+        if (ta < -tolerance || ta > 1.0 + tolerance ||
+            tb < -tolerance || tb > 1.0 + tolerance) return false;
+        return pointToSegment(a.xy(), first, last).first <= 1e-6 &&
+               pointToSegment(b.xy(), first, last).first <= 1e-6;
+    };
+    for (size_t i = 1; i < backbone.ring_geometry.points.size(); ++i)
+        if (supported(backbone.ring_geometry.points[i - 1], backbone.ring_geometry.points[i]))
+            return true;
+    for (const auto& edge : backbone.edges)
+        for (size_t i = 1; i < edge.geometry.points.size(); ++i)
+            if (supported(edge.geometry.points[i - 1], edge.geometry.points[i]))
+                return true;
+    return false;
+}
+
+bool routeIsContinuousAndCounterClockwise(const std::vector<Vec3d>& route,
+                                          const NonMotorBackbone& backbone) {
+    if (route.size() < 2) return false;
+    bool follows_ring = false;
+    const auto ring_segments = ringSegments(backbone);
+    for (size_t i = 1; i < route.size(); ++i) {
+        if ((route[i].xy() - route[i - 1].xy()).norm() <= 1e-8 ||
+            !segmentSupportedByBackbone(route[i - 1], route[i], backbone))
+            return false;
+        for (const auto& segment : ring_segments) {
+            const Vec2d forward = segment.b.xy() - segment.a.xy();
+            if (pointToSegment(route[i - 1].xy(), segment.a, segment.b).first <= 1e-6 &&
+                pointToSegment(route[i].xy(), segment.a, segment.b).first <= 1e-6 &&
+                (route[i].xy() - route[i - 1].xy()).dot(forward) < -1e-8)
+                return false;
+            if (pointToSegment(route[i - 1].xy(), segment.a, segment.b).first <= 1e-6 &&
+                pointToSegment(route[i].xy(), segment.a, segment.b).first <= 1e-6)
+                follows_ring = true;
+        }
+    }
+    if (!follows_ring) {
+        // 无环的连续开链也允许截取；边向由绕行角度决定，与输入点列方向无关。
+        const Vec2d center = openBackboneCenter(backbone);
+        for (size_t i = 1; i < route.size(); ++i) {
+            bool forward = false;
+            for (const auto& edge : backbone.edges)
+                for (size_t j = 1; j < edge.geometry.points.size(); ++j) {
+                    const auto& a = edge.geometry.points[j - 1];
+                    const auto& b = edge.geometry.points[j];
+                    if (pointToSegment(route[i - 1].xy(), a, b).first <= 1e-6 &&
+                        pointToSegment(route[i].xy(), a, b).first <= 1e-6 &&
+                        (route[i].xy() - route[i - 1].xy()).dot(b.xy() - a.xy()) *
+                            openBackboneEdgeSweep(edge, center) >= -1e-9)
+                        forward = true;
+                }
+            if (!forward) return false;
+        }
+        return true;
+    }
+    const auto& ring = backbone.ring_geometry.points;
+    if (!backbone.closed || ring.size() < 4 ||
+        (ring.front().xy() - ring.back().xy()).norm() > 1e-6)
+        return false;
+    double signed_area_twice = 0.0;
+    for (size_t i = 1; i < ring.size(); ++i)
+        signed_area_twice += cross2d(ring[i - 1].xy(), ring[i].xy());
+    return signed_area_twice > 1e-8;
+}
+
+}  // namespace
+
+std::vector<NonMotorBackboneRouteFailure> findNonMotorBackboneRouteFailures(
+    const IntersectionInput& input, NonMotorBackbone backbone) {
+    recoverClosedRingFromEdgeGraph(backbone);
+    std::vector<NonMotorBackboneRouteFailure> failures;
+    for (const auto& connection : input.connectivities) {
+        if ((connection.turn_type != ConnTurnType::Straight &&
+             connection.turn_type != ConnTurnType::TurnLeft))
+            continue;
+        // 缺失或退化车道不能借entryPtDir/exitPtDir的默认切向伪造有效延长线。
+        const Lane* entry_lane = input.findLane(connection.entry_lane_id);
+        const Lane* exit_lane = input.findLane(connection.exit_lane_id);
+        const bool valid_entry = entry_lane && entry_lane->geometry.points.size() >= 2 &&
+            (entry_lane->geometry.points.back().xy() -
+             entry_lane->geometry.points[entry_lane->geometry.points.size() - 2].xy()).norm() > EPS;
+        const bool valid_exit = exit_lane && exit_lane->geometry.points.size() >= 2 &&
+            (exit_lane->geometry.points[1].xy() - exit_lane->geometry.points[0].xy()).norm() > EPS;
+        if (!valid_entry || !valid_exit) {
+            failures.push_back({connection.id, "lane endpoint has no valid extension direction"});
+            continue;
+        }
+        const auto entry = input.entryPtDir(connection.entry_lane_id);
+        const auto exit = input.exitPtDir(connection.exit_lane_id);
+        const auto from = attachToBackbone(backbone, entry.first, entry.second, true, false);
+        const auto to = attachToBackbone(backbone, exit.first, -exit.second, true, false);
+        if (!std::isfinite(from.distance) || !std::isfinite(to.distance)) {
+            failures.push_back({connection.id,
+                "forward lane extension does not intersect an effective backbone segment"});
+            continue;
+        }
+        const std::vector<Vec3d> route = counterClockwiseBackbonePath(backbone, from, to).points;
+        if (!routeIsContinuousAndCounterClockwise(route, backbone)) {
+            failures.push_back({connection.id,
+                "backbone cut cannot form a continuous counterclockwise route"});
+        }
+    }
+    return failures;
+}
+
+void auditPrioritizedNonmotorConflicts(const IntersectionInput& input,
+    const std::vector<ConnectivityCurve>& nonmotor_curves,
+    std::vector<ConnectivityCurve>& motor_curves, const NonmotorConifg& config) {
+    // 先生成的非机动几何保持不变；机动车生成结束后仍按原规则复验重叠及适用的机非净距。
+    for (auto& motor : motor_curves) for (const auto& nonmotor : nonmotor_curves) {
+        const auto issue = [&](const std::string& reason, bool hard) {
+            if (motor.violation.reason.find(reason) != std::string::npos) return;
+            if (!motor.violation.reason.empty()) motor.violation.reason += "; ";
+            motor.violation.reason += reason;
+            if (hard) {
+                motor.status = CurveStatus::Infeasible;
+                motor.violation.type = ViolationInfo::InfeasibilityType::TopologicalBlock;
+            } else if (motor.status == CurveStatus::OK) {
+                motor.status = CurveStatus::Degraded;
+                motor.violation.type = ViolationInfo::InfeasibilityType::NarrowPassage;
+            }
+        };
+        const Lane* entry = input.findLane(nonmotor.entry_lane_id);
+        const Lane* exit = input.findLane(nonmotor.exit_lane_id);
+        if (entry && exit && entry->motor_lane == MotorLaneType::MotorLane &&
+            exit->motor_lane == MotorLaneType::NonMotorLane &&
+            minimumPolylineDistance(motor.geometry, nonmotor.geometry) + 1e-9 < config.motor_to_nm_clearance)
+            issue("nonmotor clearance conflict: " + nonmotor.id, false);
+        bool overlap = false;
+        for (size_t i = 1; i < motor.geometry.points.size() && !overlap; ++i)
+            for (size_t j = 1; j < nonmotor.geometry.points.size() && !overlap; ++j)
+                overlap = overlapLength(motor.geometry.points[i - 1].xy(), motor.geometry.points[i].xy(),
+                    nonmotor.geometry.points[j - 1].xy(), nonmotor.geometry.points[j].xy()) > 1e-6;
+        if (overlap) issue("nonmotor overlap conflict: " + nonmotor.id, true);
+    }
+}
+
 NonMotorConnectivityGenerator::NonMotorConnectivityGenerator(const NonmotorConifg& cfg)
     : config_(cfg) {}
 
 std::vector<ConnectivityCurve> NonMotorConnectivityGenerator::generate(
     const IntersectionInput& input, const std::vector<ConnectivityCurve>& motor_curves,
     NonMotorBackbone& backbone) {
-    return layoutNonMotorPaths(input, motor_curves, backbone, config_);
+    // 外围机动直行既是骨干来源，也是已占用的真实挂接；合并去重后参与原重叠/适用净距检查。
+    // 继续由有界轨位选择共同求解，不通过允许重叠或移动来源曲线来消除冲突。
+    auto reserved=motor_curves;
+    for (const auto& source:backbone.straight_gap_sources)
+        if (std::none_of(reserved.begin(),reserved.end(),[&](const ConnectivityCurve& c){return c.id==source.id;}))
+            reserved.push_back(source);
+    return layoutNonMotorPaths(input,reserved,backbone,config_);
 }
 
 }  // namespace isg

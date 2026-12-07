@@ -85,6 +85,8 @@ struct ConstraintProfile {
     bool check_g1 = false;
     bool check_curvature = false;
     bool check_ordinary_shape = false;
+    // 候选建池可只审形态，最少段数由联合搜索约束；最终审计必须复开。
+    bool check_ordinary_min_segments = true;
     bool check_uturn_shape = false;
     bool check_crosswalk = false;
     bool check_cluster = false;
@@ -95,7 +97,10 @@ struct ConstraintProfile {
     double road_edge_clearance = 0.0;
     double max_curvature = 0.25;
     double g1_angle_deg = 15.0;
-    double cluster_endpoint_tolerance = 1e-4;
+    double cluster_endpoint_tolerance = 0.15;
+    // 同簇硬约束检测真实贴合/重叠；0.18m的近平行邻近仅用于历史搜索启发式，
+    // 不能冒充非端点相交，否则同切向扇出和厘米级掉头分档会被系统性误报。
+    double cluster_adherence_tolerance = 1e-4;
     int samples = 25;
 };
 

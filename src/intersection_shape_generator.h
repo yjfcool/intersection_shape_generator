@@ -25,7 +25,9 @@ public:
     IntersectionShapeGenerator();
     explicit IntersectionShapeGenerator(const Config& config);
 
-    /// 生成路口形态：输入路口数据，输出连通曲线、车道边线与精细路口面
+    /// 生成路口形态：先预检并生成非机动，再生成机动（含预检失败的直行/左转），最后检查机非冲突并生成路口面。
+    /// 外围非机动直行补骨干时先生成机动集合并复用其最终几何；预检回退改变集合时有界重建骨干，非机动布局避开来源占位。
+    /// 预检失败只改变输出motor_logic及分流统计，输入motor_lane/fixed_shape保持原义；原因写入lastReport().warnings。
     bool generate(const IntersectionInput& input, IntersectionOutput& output, std::string out_dir="");
 
     /// 获取最近一次校验报告

@@ -43,7 +43,7 @@ bool nonmotorBoundaryVisible(const Vec3d& a, const Vec3d& b,
 }
 
 /// 有限边界按净距与圆角余量作方端外扩，取联合轮廓节点，绕真实端点而非穿过边界或无限延伸。
-/// 至多512个节点的可见图用Dijkstra求最短路径，最多检查局部12米外扩范围。
+/// 至多512个节点的可见图用Dijkstra求最短路径，搜索范围由有界调用方指定。
 std::vector<Vec3d> nonmotorBoundaryDetour(const Vec3d& start, const Vec3d& end,
     const std::vector<NonmotorBoundarySegment>& barriers, const IntersectionInput& input,
     double padding, double search_radius, const LayoutPath& path,
@@ -210,6 +210,11 @@ void avoidNonmotorBoundaries(LayoutPath& path, const IntersectionInput& input,
                 continue;
             }
             auto route = nonmotorBoundaryDetour(ga,gb,barriers,input,margin,12,path,uses,corridors);
+            // 虚拟组骨干可能横跨伸入路口的中央隔离带；12m邻域未必覆盖其
+            // 真实端点。仅完全无横道且局部失败时扩到40m，仍受512节点、
+            // 四个窗口、12次修复及全部原空间门禁约束，不穿过无限支撑线。
+            if (route.empty() && input.crosswalks.empty())
+                route = nonmotorBoundaryDetour(ga,gb,barriers,input,margin,40,path,uses,corridors);
             if (route.empty()) {
                 continue;
             }
@@ -259,8 +264,8 @@ void avoidNonmotorBoundaries(LayoutPath& path, const IntersectionInput& input,
                 // 分项保护机动车约束，不能用消除边界穿越交换新增机动车重叠或净距亏欠。
                 const Lane* entry_lane = input.findLane(path.connection->entry_lane_id);
                 const Lane* exit_lane = input.findLane(path.connection->exit_lane_id);
-                const double motor_clearance = entry_lane && exit_lane && entry_lane->motoway && !exit_lane->motoway
-                    ? config.motor_to_nm_clearance : 0;
+                const double motor_clearance = (entry_lane && exit_lane && entry_lane->motor_lane==MotorLaneType::MotorLane &&
+                    exit_lane->motor_lane==MotorLaneType::NonMotorLane) ? config.motor_to_nm_clearance : 0;
                 for (const auto& motor : motors) {
                     if (minimumPolylineDistance(trial,motor.geometry)+1e-8 <
                         std::min(motor_clearance,minimumPolylineDistance(original,motor.geometry))) { safe=false; break; }

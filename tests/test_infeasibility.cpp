@@ -3,6 +3,8 @@
 #include "constraints/infeasibility_detector.h"
 #include "constraints/fence_check.h"
 #include "optimizer/sdf_field.h"
+#include <queue>
+#include <unordered_set>
 
 using namespace isg;
 
@@ -149,4 +151,100 @@ TEST_CASE("polygonContains basic", "[fence_check]") {
     REQUIRE( polygonContains(square, Vec2d(1,1)));
     REQUIRE_FALSE(polygonContains(square, Vec2d(3,0)));
     REQUIRE_FALSE(polygonContains(square, Vec2d(0,5)));
+}
+
+// 独立保留逐查询洪泛作为等价性参考，覆盖端点格强制可达的原有语义。
+static bool referenceBfsReachable(const SDFField& sdf, const Polygon2d& fence,
+                  const Vec2d& start, const Vec2d& goal, double mc) {
+    if (!sdf.valid())
+        return true;
+    std::pair<int, int> _sc = sdf.worldToCell(start);
+    int sr = _sc.first;
+    int sc_ = _sc.second;
+    std::pair<int, int> _gc = sdf.worldToCell(goal);
+    int gr = _gc.first;
+    int gc_ = _gc.second;
+    int rows = sdf.rows(), cols = sdf.cols();
+    auto key = [&](int r, int c) { return r * cols + c; };
+    std::unordered_set<int> vis;
+    std::queue<std::pair<int, int>> q;
+    // 起终点由连接关系强制指定，其所在栅格必须视为可行域的一部分：连接点通常
+    // 就落在围栏（路口面）边界上，格心因半格偏移常常落到围栏外，若一并套用
+    // 围栏/净距门禁，任何干净通道都会被误判成拓扑死锁。
+    auto isEndpointCell = [&](int r, int c) {
+        return (r == sr && c == sc_) || (r == gr && c == gc_);
+    };
+    auto push = [&](int r, int c) {
+        if (r < 0 || r >= rows || c < 0 || c >= cols)
+            return;
+        if (vis.count(key(r, c)))
+            return;
+        if (!isEndpointCell(r, c)) {
+            Vec2d w = sdf.cellToWorld(r, c);
+            std::pair<double, Vec2d> _q = sdf.queryWithGrad(w);
+            if (_q.first < mc)
+                return;
+            if (!fence.outer.empty() && !polygonContains(fence, w))
+                return;
+        }
+        vis.insert(key(r, c));
+        q.push({r, c});
+    };
+    push(sr, sc_);
+    int dx[] = {0, 0, 1, -1, 1, 1, -1, -1}, dy[] = {1, -1, 0, 0, 1, -1, 1, -1};
+    while (!q.empty()) {
+        std::pair<int, int> _fr = q.front();
+        int r = _fr.first;
+        int c = _fr.second;
+        q.pop();
+        if (r == gr && c == gc_)
+            return true;
+        for (int d = 0; d < 8; ++d)
+            push(r + dx[d], c + dy[d]);
+    }
+    return false;
+}
+
+TEST_CASE("BFS component cache matches flood fill and invalidates on scene edits",
+          "[infeasibility][component_cache]") {
+    BoundingBox2d roi; roi.min_pt = Vec2d(-2,-4); roi.max_pt = Vec2d(12,4);
+    SDFField sdf;
+    Obstacle blocker; blocker.id = "divider";
+    blocker.geometry.outer = {Vec3d(4,-4),Vec3d(5,-4),Vec3d(5,1),Vec3d(4,1)};
+    sdf.build(roi, {blocker}, 0.5, 0.0);
+    Polygon2d fence;
+    fence.outer = {Vec3d(0,-3),Vec3d(10,-3),Vec3d(10,3),Vec3d(0,3)};
+    const std::vector<Vec2d> points = {Vec2d(0,0),Vec2d(10,0),Vec2d(2,-2),
+        Vec2d(8,-2),Vec2d(4.1,0),Vec2d(4.4,0),Vec2d(5.1,0),
+        Vec2d(4,2),Vec2d(11,2),Vec2d(-1,-2)};
+    const auto verify = [&](const SDFField& field, const Polygon2d& domain) {
+        for (double clearance : {0.0,0.3,0.8})
+            for (const auto& start : points)
+                for (const auto& goal : points) {
+                    INFO("start " << start.x() << "," << start.y()
+                         << " goal " << goal.x() << "," << goal.y()
+                         << " clearance " << clearance);
+                    CHECK(bfsReachable(field, domain, start, goal, clearance) ==
+                          referenceBfsReachable(field, domain, start, goal, clearance));
+                }
+    };
+    verify(sdf, fence);
+    const auto original_revision = sdf.revision();
+    const SDFField copy = sdf;
+    CHECK(copy.revision() == original_revision);
+    verify(copy, fence);
+    // 原对象局部更新后版本改变；副本必须仍使用其自己的旧网格连通性。
+    blocker.geometry.outer = {Vec3d(4,-4),Vec3d(5,-4),Vec3d(5,4),Vec3d(4,4)};
+    sdf.updateRegion(roi, {blocker});
+    CHECK(sdf.revision() != original_revision);
+    verify(sdf, fence);
+    verify(copy, fence);
+    fence.outer[2].y() = 0.5;
+    verify(sdf, fence);  // 同一SDF但围栏变化也必须失效。
+    const auto update_revision = sdf.revision();
+    sdf.build(roi, {}, 0.5, 0.0);
+    CHECK(sdf.revision() != update_revision);
+    verify(sdf, fence);
+    sdf.build(roi, {}, 0.5, 0.0);  // SDF自身的build缓存命中也要准确失效。
+    verify(sdf, fence);
 }
