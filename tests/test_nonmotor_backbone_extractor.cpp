@@ -2270,6 +2270,142 @@ TEST_CASE("NonMotorBackboneExtractor preserves inward road gap geometry and shar
     }
 }
 
+// 目标43121655默认2m外扩须接入闭环；显式1.1m另覆盖原末段支撑线回折，验证有限交点截取。
+// 逐段验内偏移、XYZ公共节点、端点调整、fence/洞、Boundary和自交；道路反序及刚体变换不改形态。
+TEST_CASE("216997312 clips road 43121655 into the crosswalk backbone ring",
+          "[road_gap][finite_clip][216997312]") {
+    using namespace isg;
+    const auto original=IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+
+        "/datas/216997312_100000531.json");
+    CHECK(NonMotorGapOptions().surface_expansion==Catch::Approx(2.0));
+    for(double expansion:{1.1,2.0}) {
+        std::vector<Vec3d> reference;
+        for(int variant:{0,1,2}) {
+            auto input=original;
+            const double angle=variant==2?0.63:0.0;
+            const Vec2d shift=variant==2?Vec2d(120,-83):Vec2d::Zero().eval();
+            const auto map=[&](const Vec3d& p) {return Vec3d(
+                Vec2d(std::cos(angle)*p.x()-std::sin(angle)*p.y(),
+                      std::sin(angle)*p.x()+std::cos(angle)*p.y())+shift,p.z());};
+            if(variant==2) {
+                for(auto& p:input.area.geometry.outer)p=map(p);
+                for(auto& b:input.boundaries)for(auto& p:b.geometry.points)p=map(p);
+                for(auto& cw:input.crosswalks)for(auto& p:cw.geometry.outer)p=map(p);
+                for(auto& l:input.lanes)for(auto& p:l.geometry.points)p=map(p);
+                for(auto& e:input.lane_edges)for(auto& p:e.geometry.points)p=map(p);
+            }
+            if(variant==1) {
+                std::reverse(input.crosswalks.begin(),input.crosswalks.end());
+                std::reverse(input.boundaries.begin(),input.boundaries.end());
+                for(auto& b:input.boundaries)std::reverse(b.geometry.points.begin(),b.geometry.points.end());
+            }
+            NonMotorGapOptions disabled;disabled.search_radius=0;
+            const auto before=NonMotorBackboneExtractor("./cmake-build-debug",disabled).run(input,{});
+            NonMotorGapOptions options;options.surface_expansion=expansion;
+            const auto started=std::chrono::steady_clock::now();
+            const auto bb=NonMotorBackboneExtractor("./cmake-build-debug",options).run(input,{});
+            INFO("expansion="<<expansion<<" variant="<<variant);
+            CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<15);
+            REQUIRE(bb.closed);CHECK(bb.connected_components==1);CHECK(bb.diagnostics.empty());
+            CHECK(bb.edges.size()==8);CHECK(bb.ring_edges.size()==8);CHECK(bb.branch_edges.empty());
+            const auto* a=edgeContainingId(bb,"cw_100000449_spine");
+            const auto* b=edgeContainingId(bb,"cw_100000461_spine");
+            const auto* old_a=edgeContainingId(before,"cw_100000449_spine");
+            const auto* old_b=edgeContainingId(before,"cw_100000461_spine");
+            REQUIRE(a);REQUIRE(b);REQUIRE(old_a);REQUIRE(old_b);
+            const auto gap=std::find_if(bb.edges.begin(),bb.edges.end(),[&](const NonMotorBackboneEdge& e) {
+                return e.id.find("gap_road_")==0 && e.from==a->to && e.to==b->from;
+            });
+            REQUIRE(gap!=bb.edges.end());const auto& points=gap->geometry.points;
+            REQUIRE(points.size()>=8);
+            CHECK(points.front()==a->geometry.points.back());CHECK(points.back()==b->geometry.points.front());
+            CHECK(dist(points.front(),old_a->geometry.points.back())<3);
+            CHECK(dist(points.back(),old_b->geometry.points.front())<3);
+            const auto road=std::find_if(input.boundaries.begin(),input.boundaries.end(),
+                [](const Boundary& r){return r.id=="43121655";});REQUIRE(road!=input.boundaries.end());
+            for(size_t i=1;i<points.size();++i) {
+                const Vec3d mid=0.5*(points[i-1]+points[i]);
+                const Vec2d d=points[i].xy()-points[i-1].xy();
+                bool offset_segment=false;
+                for(size_t j=1;j<road->geometry.points.size();++j) {
+                    const Vec2d r=road->geometry.points[j].xy()-road->geometry.points[j-1].xy();
+                    if(std::abs(cross2d(d.normalized(),r.normalized()))<1e-7 &&
+                        std::abs(pointToSegment(mid,road->geometry.points[j-1],road->geometry.points[j]).first-0.9)<1e-7)
+                        offset_segment=true;
+                }
+                CHECK(offset_segment);
+                for(const auto& boundary:input.boundaries)for(size_t j=1;j<boundary.geometry.points.size();++j)
+                    CHECK_FALSE(segmentsIntersect(points[i-1].xy(),points[i].xy(),
+                        boundary.geometry.points[j-1].xy(),boundary.geometry.points[j].xy(),nullptr));
+                for(size_t j=i+2;j<points.size();++j)
+                    CHECK_FALSE(segmentsIntersect(points[i-1].xy(),points[i].xy(),points[j-1].xy(),points[j].xy(),nullptr));
+                const size_t samples=size_t(std::ceil(d.norm()/0.1));
+                for(size_t j=0;j<=samples;++j) {
+                    const Vec2d p=(points[i-1]+double(j)/samples*(points[i]-points[i-1])).xy();
+                    CHECK(pointInPolygon(p,input.area.geometry.outer));
+                    for(const auto& hole:input.area.geometry.holes)CHECK_FALSE(pointInPolygon(p,hole));
+                }
+            }
+            for(const auto& e:bb.edges) {
+                CHECK(e.id.find("gap_ring_")!=0);
+                for(const auto& n:bb.nodes) {
+                    if(n.id==e.from)CHECK(n.point==e.geometry.points.front());
+                    if(n.id==e.to)CHECK(n.point==e.geometry.points.back());
+                }
+            }
+            if(variant==0)reference=points;
+            else {
+                REQUIRE(reference.size()==points.size());
+                for(size_t i=0;i<points.size();++i) {
+                    CHECK(dist(points[i],map(reference[i]))<1e-3);
+                    CHECK(std::abs(points[i].z()-reference[i].z())<1e-5);
+                }
+            }
+        }
+    }
+}
+
+// 新有限截取路径仍执行原空间与拓扑门禁，不因有真实交点而接受断缝、跨层或新增障碍。
+TEST_CASE("216997312 finite road clipping rejects blockers and broken source roads",
+          "[road_gap][finite_clip][216997312]") {
+    using namespace isg;
+    const auto original=IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+
+        "/datas/216997312_100000531.json");
+    for(int kind:{0,1,2,3,4}) {
+        auto input=original;
+        const Vec2d midpoint(-32.52,-20.63),normal(0.655,0.755),along(-0.755,0.655);
+        if(kind==0) {
+            Boundary wall;wall.id="finite-clip-wall";wall.type=Boundary::Type::Other;
+            wall.geometry.points={Vec3d(midpoint-1.5*normal),Vec3d(midpoint+1.5*normal)};
+            input.boundaries.push_back(wall);
+        } else if(kind<=2) {
+            Polygon2d box;box.outer={Vec3d(midpoint-normal-along),Vec3d(midpoint+normal-along),
+                Vec3d(midpoint+normal+along),Vec3d(midpoint-normal+along)};
+            if(kind==1){Obstacle o;o.geometry=box;input.obstacles.push_back(o);}
+            else input.area.geometry.holes.push_back(box.outer);
+        } else {
+            auto road=std::find_if(input.boundaries.begin(),input.boundaries.end(),
+                [](const Boundary& b){return b.id=="43121655";});REQUIRE(road!=input.boundaries.end());
+            auto tail=*road;tail.id+="-tail";
+            tail.geometry.points.erase(tail.geometry.points.begin(),tail.geometry.points.begin()+8);
+            road->geometry.points.resize(8);
+            if(kind==4) {
+                tail.geometry.points.insert(tail.geometry.points.begin(),road->geometry.points.back());
+                for(auto& p:tail.geometry.points)p.z()+=2.0;
+            }
+            input.boundaries.push_back(tail);
+        }
+        const auto bb=NonMotorBackboneExtractor("./cmake-build-debug").run(input,{});
+        const auto* a=edgeContainingId(bb,"cw_100000449_spine");
+        const auto* b=edgeContainingId(bb,"cw_100000461_spine");REQUIRE(a);REQUIRE(b);
+        INFO("blocker="<<kind);
+        CHECK(std::none_of(bb.edges.begin(),bb.edges.end(),[&](const NonMotorBackboneEdge& e) {
+            return e.id.find("gap_road_")==0 && e.from==a->to && e.to==b->from;
+        }));
+        CHECK_FALSE(bb.closed);
+    }
+}
+
 // 道路边缘连接可跨过普通20米端点搜索范围；最终仍沿道路有效段内移，并保持公共节点一致。
 TEST_CASE("NonMotorBackboneExtractor uses an inward road edge for a long backbone gap") {
     isg::IntersectionInput input;
@@ -2320,7 +2456,8 @@ TEST_CASE("NonMotorBackboneExtractor rejects invalid road gap candidates") {
         road.geometry.points.front() = isg::Vec3d(5.01, 0); input.boundaries.push_back(road);
     }
     SECTION("expanded surface misses road") {
-        for (auto& p : input.boundaries[0].geometry.points) p.y() = -2;
+        // 默认外扩现为2m，本节保持道路严格位于外扩面外，避免将边界接触误作未命中。
+        for (auto& p : input.boundaries[0].geometry.points) p.y() = -2.1;
     }
     SECTION("search radius") {
         options.search_radius = 9;

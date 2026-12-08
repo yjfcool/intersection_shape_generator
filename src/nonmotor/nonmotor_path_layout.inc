@@ -11,6 +11,7 @@ struct LayoutPath {
     // 虚拟组骨干距车道端点仅2m；保留可输出的短直段，避免圆角吃满挂接距离。
     double endpoint_straight_reserve = 0.0;
     bool fixed = false, connected = true, spacing_feasible = true;
+    bool outer_nonmotor_right_turn = false;
     size_t rank = 0, count = 1;
 };
 struct LayoutCorridor {
@@ -198,6 +199,10 @@ std::vector<size_t> stationPaths(const LayoutCorridor& c, double station,
         active.push_back(u.path);
     }
     std::sort(active.begin(), active.end(), [&](size_t a, size_t b) {
+        // 道路骨干正法向朝路口中心；右转非机动挂接先占负向外侧轨位。
+        const int outer_a = paths[a].outer_nonmotor_right_turn ? 0 : 1;
+        const int outer_b = paths[b].outer_nonmotor_right_turn ? 0 : 1;
+        if (outer_a != outer_b) return outer_a < outer_b;
         return std::make_tuple(uturnTrackSide(paths[a], c), paths[a].rank, a) <
                std::make_tuple(uturnTrackSide(paths[b], c), paths[b].rank, b);
     });
@@ -561,6 +566,12 @@ std::vector<ConnectivityCurve> layoutNonMotorPaths(const IntersectionInput& inpu
         p.exit = Vec3d(exit.first, laneEndpointZ(input, connection.exit_lane_id, false));
         p.entry_dir = entry.second; p.exit_dir = exit.second;
         p.fixed = connection.fixed_shape && connection.geometry.points.size() >= 2;
+        const Lane* entry_lane = input.findLane(connection.entry_lane_id);
+        const Lane* exit_lane = input.findLane(connection.exit_lane_id);
+        p.outer_nonmotor_right_turn = !p.fixed && connection.motor_lane == MotorLaneType::NonMotorLane &&
+            connection.turn_type == ConnTurnType::TurnRight && entry_lane && exit_lane &&
+            entry_lane->motor_lane == MotorLaneType::NonMotorLane &&
+            exit_lane->motor_lane == MotorLaneType::NonMotorLane;
         if (p.fixed) p.raw = connection.geometry.points;
         else {
             auto from = attachToBackbone(backbone, entry.first, entry.second, true);

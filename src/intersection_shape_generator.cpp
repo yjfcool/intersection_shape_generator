@@ -187,6 +187,74 @@ bool IntersectionShapeGenerator::generate(
             generated_curves=cgen.generate(norm_input,sdf,&opt_ms);
             ElevationInterpolator(generated_curves,norm_input);
         }
+
+        // 无右侧途经组的非机动右转按既有规则先尝试机动形态。若其只因真实RoadEdge
+        // 穿越/净距而不可行，折点候选可能被同簇几何阻断；此时把该连接与现有非机动
+        // 集合一起作一次有限骨干布局回退。仅全批状态OK才原子替换，避免单独改13后
+        // 破坏共享通道；其余机动成员以占用曲线参与重叠/净距检查。
+        std::unordered_set<ConnId> road_edge_fallback_ids;
+        for (const auto& curve : generated_curves) {
+            if (curve.motor_lane != MotorLaneType::NonMotorLane || curve.fixed_shape ||
+                curve.turn_type != ConnTurnType::TurnRight || curve.status != CurveStatus::Infeasible ||
+                (curve.violation.reason.find("physical.boundary") == std::string::npos &&
+                 curve.violation.reason.find("physical.road_edge_clearance") == std::string::npos)) continue;
+            const auto connection = std::find_if(norm_input.connectivities.begin(),norm_input.connectivities.end(),
+                [&](const Connectivity& value) {return value.id == curve.id;});
+            if (connection != norm_input.connectivities.end()) {
+                const Lane* entry_lane = norm_input.findLane(connection->entry_lane_id);
+                const Lane* exit_lane = norm_input.findLane(connection->exit_lane_id);
+                // 非机动挂接只能连接两端均声明为非机动车道的连接；混合/机动车端
+                // 保留机动逻辑，不能借用非机动骨干绕行。
+                if (entry_lane && exit_lane &&
+                    entry_lane->motor_lane == MotorLaneType::NonMotorLane &&
+                    exit_lane->motor_lane == MotorLaneType::NonMotorLane)
+                    road_edge_fallback_ids.insert(curve.id);
+            }
+        }
+        if (!road_edge_fallback_ids.empty() && !nonmotor_input.connectivities.empty()) {
+            const auto fallback_started = std::chrono::steady_clock::now();
+            IntersectionInput fallback_input = nonmotor_input;
+            for (const auto& connection : norm_input.connectivities)
+                if (road_edge_fallback_ids.count(connection.id)) fallback_input.connectivities.push_back(connection);
+            auto reserved_motor = generated_curves;
+            reserved_motor.erase(std::remove_if(reserved_motor.begin(),reserved_motor.end(),
+                [&](const ConnectivityCurve& curve) {return road_edge_fallback_ids.count(curve.id)>0;}),reserved_motor.end());
+            NonMotorConnectivityGenerator fallback_generator;
+            auto fallback_curves = fallback_generator.generate(fallback_input,reserved_motor,nonmotor_backbone);
+            ElevationInterpolator(fallback_curves,fallback_input);
+            Vec2d center(0,0);
+            for (const auto& point : input.area.geometry.outer) center += point.xy();
+            if (!input.area.geometry.outer.empty()) center /= static_cast<double>(input.area.geometry.outer.size());
+            const auto mean_radial_distance = [&](const LineString2d& line) {
+                double total = 0;
+                for (const auto& point : line.points) total += (point.xy()-center).norm();
+                return line.points.empty() ? 0.0 : total/static_cast<double>(line.points.size());
+            };
+            const bool complete_fallback = fallback_curves.size() == fallback_input.connectivities.size() &&
+                std::all_of(fallback_curves.begin(),fallback_curves.end(),[](const ConnectivityCurve& curve) {
+                    return curve.status == CurveStatus::OK && curve.geometry.points.size() >= 2;
+                }) && std::all_of(fallback_curves.begin(),fallback_curves.end(),[&](const ConnectivityCurve& curve) {
+                    if (!road_edge_fallback_ids.count(curve.id)) return true;
+                    const auto original = std::find_if(generated_curves.begin(),generated_curves.end(),
+                        [&](const ConnectivityCurve& value) {return value.id == curve.id;});
+                    // 右转非机动回退必须整体向远离路口中心侧移动；少量采样误差允许1cm。
+                    return original == generated_curves.end() ||
+                        mean_radial_distance(curve.geometry) + 0.01 >= mean_radial_distance(original->geometry);
+                });
+            if (complete_fallback) {
+                generated_curves.erase(std::remove_if(generated_curves.begin(),generated_curves.end(),
+                    [&](const ConnectivityCurve& curve) {return road_edge_fallback_ids.count(curve.id)>0;}),generated_curves.end());
+                nonmotor_curves.swap(fallback_curves);
+                for (const auto& id : road_edge_fallback_ids) motor_connection_ids.erase(id);
+                norm_input.connectivities.erase(std::remove_if(norm_input.connectivities.begin(),norm_input.connectivities.end(),
+                    [&](const Connectivity& connection) {return road_edge_fallback_ids.count(connection.id)>0;}),
+                    norm_input.connectivities.end());
+                output.perf.motor_count = motor_connection_ids.size();
+                output.perf.nonmotor_count = fallback_input.connectivities.size();
+            }
+            output.perf.nonmotor_ms += std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-fallback_started).count();
+        }
         auditPrioritizedNonmotorConflicts(input, nonmotor_curves, generated_curves);
         output.perf.optimize_ms = opt_ms;
         output.connectivity_curves = std::move(generated_curves);

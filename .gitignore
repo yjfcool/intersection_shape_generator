@@ -23,6 +23,8 @@ cmake-build-core/
 depends/
 depends.bak/
 src/others/
+cmake-build-fast/
+nonmotor_backbone.csv
 
 # 统一测试报表产物（tools/test_report.py）
 reports/

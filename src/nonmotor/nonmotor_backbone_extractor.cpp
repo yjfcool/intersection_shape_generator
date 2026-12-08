@@ -1466,6 +1466,17 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_inp
     std::vector<GapConnection> isolated_gaps;
     // 道路边缘优先于原3米Gap；只移动断头端点，避免改变共享节点上其他骨干的方向。
     const RoadGapNetwork road_network(input);
+    // 道路图无向，但多源最短路的同成本裁剪点受起点方向影响。按骨干ID统一查询方向，
+    // 读回时恢复调用方方向，使输入数组/道路数字化反序不能改变同一对骨干的候选范围。
+    const auto road_path = [&](const Vec3d& from, const Vec3d& to,
+        const std::vector<Polygon2d>& first_surface, const std::vector<Polygon2d>& second_surface,
+        const Primitive& first, const Primitive& second, double radius, bool anchored) {
+        const bool reverse = first.id > second.id;
+        auto points = reverse ? road_network.path(to,from,second_surface,first_surface,radius,anchored)
+                              : road_network.path(from,to,first_surface,second_surface,radius,anchored);
+        if (reverse) std::reverse(points.begin(),points.end());
+        return points;
+    };
     // 真实横道沿用完整骨干空间验收；组骨干包含组内边线的既有交叉，只验新增空间。
     // 两种场景都检查完整连接自交，不允许Gap/延长段引入新的穿障、越界或骨干交叉。
     const auto validated_road_parts = [&](const std::vector<Vec3d>& points,
@@ -1496,10 +1507,18 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_inp
         if (!node_points.empty()) gap_center /= static_cast<double>(node_points.size());
     }
     std::vector<std::vector<Polygon2d>> expanded_surfaces(primitives.size());
+    std::vector<std::vector<Polygon2d>> inner_surfaces(primitives.size());
+    // 扩大至2m不能丢弃原1m内已有的合法形态：优先验证1m内层，失败后再用完整配置外扩。
+    // 外层优先端点投影锚点，避免最短桥段跳过横道内转折后外推斜线；失败再试最短桥段。
+    // 两层均为显式surface_expansion的子集，每对最多四次局部查询，所有候选共用完整门禁。
+    const bool use_inner_surface = gap_options_.surface_expansion > 1.0 + kPointTolerance;
     if (!road_network.segments.empty() && gap_options_.search_radius > 0)
         for (size_t i = 0; i < primitives.size(); ++i) {
             const Polygon2d* surface = backboneObjectSurface(primitives[i], input);
-            if (surface) expanded_surfaces[i] = roadGapExpandedSurface(*surface, gap_options_.surface_expansion);
+            if (surface) {
+                expanded_surfaces[i] = roadGapExpandedSurface(*surface, gap_options_.surface_expansion);
+                if (use_inner_surface) inner_surfaces[i] = roadGapExpandedSurface(*surface,1.0);
+            }
         }
     // 道路边缘有效段可能连接相距超过普通端点Gap搜索范围的骨干；道路优先阶段使用独立上限，
     // 但仍受search_radius<=0总开关约束，避免把普通直线补连的范围意外放大。
@@ -1573,7 +1592,18 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_inp
         }
         if (!attached && source.curve) bb.diagnostics.push_back("straight backbone gap rejected: "+source.connection->id);
     }
-    for (size_t node = 0; node < node_points.size() && !road_network.segments.empty(); ++node) {
+    // 先按骨干ID及首尾角色稳定处理断头端点；否则输入反序会先移动另一端骨干，改变后续候选门禁。
+    std::vector<size_t> road_node_order;
+    if (!road_network.segments.empty()) for (size_t node = 0; node < node_points.size(); ++node)
+        if (incident_spines[node] == 1) road_node_order.push_back(node);
+    std::sort(road_node_order.begin(),road_node_order.end(),[&](size_t a,size_t b) {
+        const auto& first=endpoint_owners[a].front(); const auto& second=endpoint_owners[b].front();
+        if (primitives[first.primitive_index].id != primitives[second.primitive_index].id)
+            return primitives[first.primitive_index].id < primitives[second.primitive_index].id;
+        if (first.is_first != second.is_first) return first.is_first;
+        return a < b;
+    });
+    for (const size_t node : road_node_order) {
         if (incident_spines[node] != 1 || road_joined[node] || straight_reserved[node] || gap_options_.search_radius <= 0) continue;
         const auto owner = endpoint_owners[node].front();
         struct RoadCandidate { double distance; size_t node; bool road_supported; };
@@ -1614,11 +1644,13 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_inp
             if (connectedWithinSearchRadius(opposite, other, node_points[node])) continue;
             Primitive& first = primitives[owner.primitive_index];
             Primitive& second = primitives[other_owner.primitive_index];
-            // 原最短桥段失败才补一次端点投影锚点路径；不改变已合法道路的既有范围。
-            for (bool anchor_endpoints : {false,true}) {
-                auto points = road_network.path(node_points[node], node_points[other],
-                    expanded_surfaces[owner.primitive_index], expanded_surfaces[other_owner.primitive_index],
-                    road_edge_radius,anchor_endpoints);
+            // 内层先最短桥段、后投影锚点；完整外扩层先锚点保留转折，再回退最短桥段。
+            for (size_t attempt = 0; attempt < (use_inner_surface ? 4u : 2u); ++attempt) {
+                const bool anchor_endpoints = use_inner_surface && attempt >= 2 ? attempt % 2 == 0 : attempt % 2 != 0;
+                const auto& surfaces = use_inner_surface && attempt < 2 ? inner_surfaces : expanded_surfaces;
+                auto points = road_path(node_points[node], node_points[other],
+                    surfaces[owner.primitive_index], surfaces[other_owner.primitive_index],
+                    first,second,road_edge_radius,anchor_endpoints);
                 // 偏移后道路线端点和骨干支撑线交点各承担一份法向偏移；公共点允许的
                 // 延长量相应增加两份 inward_offset。只有超出普通Gap范围的长道路连接
                 // 才启用这项道路延长余量，普通候选仍严格服从显式endpoint_adjustment。
@@ -2241,10 +2273,12 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_inp
                     const bool first_start = route_edges[i].from == "n" + std::to_string(from);
                     const bool second_start = route_edges[j].from == "n" + std::to_string(to);
                     // 与道路优先阶段保持同一有界候选顺序，不把最短桥段失败当作道路不可用。
-                    for (bool anchor_endpoints : {false,true}) {
-                        auto points = road_network.path(node_points[from], node_points[to],
-                            roadGapExpandedSurface(*first_surface, gap_options_.surface_expansion),
-                            roadGapExpandedSurface(*second_surface, gap_options_.surface_expansion), road_edge_radius,anchor_endpoints);
+                    for (size_t attempt = 0; attempt < (use_inner_surface ? 4u : 2u); ++attempt) {
+                        const bool anchor_endpoints = use_inner_surface && attempt >= 2 ? attempt % 2 == 0 : attempt % 2 != 0;
+                        const double expansion = use_inner_surface && attempt < 2 ? 1.0 : gap_options_.surface_expansion;
+                        auto points = road_path(node_points[from], node_points[to],
+                            roadGapExpandedSurface(*first_surface, expansion),
+                            roadGapExpandedSurface(*second_surface, expansion),first,second,road_edge_radius,anchor_endpoints);
                         NonMotorGapOptions road_options = gap_options_;
                         if (candidate.distance > gap_options_.search_radius + kPointTolerance)
                             road_options.endpoint_adjustment += 2.0 * gap_options_.inward_offset;

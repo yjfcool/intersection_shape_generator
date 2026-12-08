@@ -319,7 +319,8 @@ struct RoadGapNetwork {
 
 /// 沿整段道路相对中心的主导内侧统一偏移；凹形道路的局部支撑线可跨过中心，不能据此翻侧或拒绝。
 /// 用支撑线交点保持平行形态，过长尖角不接受；实际越界/穿障由完整路径空间门禁检查。
-/// 首尾与原骨干无限线求交但禁止吞掉/反转骨干，交点Z沿原骨干插值。
+/// 优先在偏移后的有限折线上求骨干交点并裁掉外侧头尾；无有限交点时仅允许首端起点外、
+/// 尾端终点外的道路延长，禁止末段反向回接。保留内部点XYZ，公共交点Z沿骨干插值，不吞掉/反转骨干。
 bool shiftedRoadGap(std::vector<Vec3d>& points, const Vec2d& center,
                     const Primitive& first, bool first_start, const Primitive& second, bool second_start,
                     const NonMotorGapOptions& options) {
@@ -351,22 +352,49 @@ bool shiftedRoadGap(std::vector<Vec3d>& points, const Vec2d& center,
             shifted[i] = Vec3d(points[i].xy() + offset, points[i].z());
         }
     }
-    const auto common_point = [&](const Primitive& spine, bool start, size_t index, const Vec2d& direction) {
+    // 交点按道路折线参数排序；第一条骨干取首个合法有限交点，第二条取最后一个。
+    // 只扫描各段一次，不枚举交点组合；顺序逆转、过长调整及全部空间门禁仍须拒绝。
+    struct Hit { double position; Vec3d point; };
+    const auto common_point = [&](const Primitive& spine, bool start, bool at_front, Hit& hit) {
         const Vec3d endpoint = start ? spine.first : spine.last;
         const Vec3d other = start ? spine.last : spine.first;
         const Vec2d along = endpoint.xy() - other.xy();
-        const double denominator = cross2d(along, direction);
-        if (std::abs(denominator) < 1e-9) return false;
-        const double t = cross2d(shifted[index].xy() - other.xy(), direction) / denominator;
-        const Vec3d p(other.xy() + t * along, other.z() + t * (endpoint.z() - other.z()));
-        if (t <= 1e-6 || dist(p, endpoint) > options.endpoint_adjustment) return false;
-        shifted[index] = p; return true;
+        const auto intersect = [&](size_t i, bool extension, Hit& result) {
+            const Vec2d delta = shifted[i + 1].xy() - shifted[i].xy();
+            const double denominator = cross2d(along, delta);
+            if (std::abs(denominator) < 1e-9) return false;
+            const double t = cross2d(shifted[i].xy() - other.xy(), delta) / denominator;
+            double u = cross2d(shifted[i].xy() - other.xy(), along) / denominator;
+            if (extension ? (at_front ? u >= 0 : u <= 1) : (u < -1e-9 || u > 1 + 1e-9)) return false;
+            const Vec3d point(other.xy() + t * along, other.z() + t * (endpoint.z() - other.z()));
+            if (t <= 1e-6 || dist(point, endpoint) > options.endpoint_adjustment) return false;
+            if (!extension) u = std::max(0.0, std::min(1.0, u));
+            result = {double(i) + u, point}; return true;
+        };
+        for (size_t step = 0; step + 1 < shifted.size(); ++step) {
+            const size_t i = at_front ? step : shifted.size() - 2 - step;
+            if (intersect(i, false, hit)) return true;
+        }
+        // 来源面裁剪可能截短道路；延长仅沿真正的首尾向外射线，不使用内部段无限支撑线。
+        return intersect(at_front ? 0 : shifted.size() - 2, true, hit);
     };
-    if (!common_point(first, first_start, 0, directions.front()) ||
-        !common_point(second, second_start, shifted.size() - 1, directions.back())) return false;
-    for (size_t i = 1; i < shifted.size(); ++i)
-        if ((shifted[i].xy() - shifted[i - 1].xy()).dot(directions[i - 1]) <= 1e-6) return false;
-    points.swap(shifted); return true;
+    Hit from, to;
+    if (!common_point(first, first_start, true, from) ||
+        !common_point(second, second_start, false, to) || to.position <= from.position + 1e-9) return false;
+    std::vector<Vec3d> clipped{from.point};
+    std::vector<double> positions{from.position};
+    for (size_t i = 1; i + 1 < shifted.size(); ++i)
+        if (double(i) > from.position + 1e-9 && double(i) < to.position - 1e-9) {
+            clipped.push_back(shifted[i]); positions.push_back(double(i));
+        }
+    clipped.push_back(to.point); positions.push_back(to.position);
+    // 每个保留段仍须沿对应原道路方向前进；有限裁剪不能豁免尖角偏移引入的倒退。
+    for (size_t i = 1; i < clipped.size(); ++i) {
+        const double middle = 0.5 * (positions[i - 1] + positions[i]);
+        const size_t source = static_cast<size_t>(std::max(0.0, std::min(double(directions.size() - 1), std::floor(middle))));
+        if ((clipped[i].xy() - clipped[i - 1].xy()).dot(directions[source]) <= 1e-6) return false;
+    }
+    points.swap(clipped); return true;
 }
 
 }  // namespace

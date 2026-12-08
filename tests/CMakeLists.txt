@@ -32,6 +32,8 @@ add_ig_test(test_integration)
 add_ig_test(test_scenarios)
 add_ig_test(test_refactored_modules)
 add_ig_test(test_nonmotor_backbone_extractor)
+# 直接包含提取器实现的内部几何专项，不暴露测试专用公共接口。
+add_ig_test(test_nonmotor_road_gap_geometry)
 add_ig_test(test_nonmotor_connectivity_generator)
 add_ig_test(test_perf_caches)
 add_ig_test(test_shapefile)

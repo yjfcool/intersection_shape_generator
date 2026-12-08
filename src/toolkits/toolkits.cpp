@@ -431,6 +431,10 @@ namespace isg {
             Vec2d entry_pt  = input.entryPtDir(conn.entry_lane_id).first;
             Vec2d entry_dir = input.entryPtDir(conn.entry_lane_id).second;
 
+            // 非机动挂接的入口、出口必须都连接非机动车道。
+            // 混合端属性或任一机动车端一律留在机动逻辑，不能因转向/提右规则例外接管。
+            if (!entry_is_nonmotor || !exit_is_nonmotor) return true;
+
             // B. 按路口周边顺序识别真实右侧途经组，有组即沿非机动骨干挂接，不再要求提右。
             // 无组且任一端提右仍走机动；无组无提右及无法定位时保留机动处理，不能猜测空旷准入。
             if (conn.turn_type == ConnTurnType::TurnRight) {

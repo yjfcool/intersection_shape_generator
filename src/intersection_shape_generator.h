@@ -25,7 +25,8 @@ public:
     IntersectionShapeGenerator();
     explicit IntersectionShapeGenerator(const Config& config);
 
-    /// 生成路口形态：先预检并生成非机动，再生成机动（含预检失败的直行/左转），最后检查机非冲突并生成路口面。
+    /// 生成路口形态：先预检并生成非机动，再生成机动（含预检失败的直行/左转）；
+    /// 声明非机动的右转若机动初解真实违反RoadEdge约束，则与既有非机动连接作一次有界联合骨干回退，整批合格后才切换逻辑。
     /// 外围非机动直行补骨干时先生成机动集合并复用其最终几何；预检回退改变集合时有界重建骨干，非机动布局避开来源占位。
     /// 预检失败只改变输出motor_logic及分流统计，输入motor_lane/fixed_shape保持原义；原因写入lastReport().warnings。
     bool generate(const IntersectionInput& input, IntersectionOutput& output, std::string out_dir="");

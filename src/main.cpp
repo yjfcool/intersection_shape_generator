@@ -18,6 +18,7 @@ int main(int argc, char* argv[]) {
     } else {
         files = {
             // 有人行横道/安全岛的非机动
+            std::string(PROJECT_ROOT_DIR) + "/datas/216997312_100000531.json",
             std::string(PROJECT_ROOT_DIR) + "/datas/216784982_110004764.json",
             ///*
             std::string(PROJECT_ROOT_DIR) + "/datas/216798546_110003449.json",
