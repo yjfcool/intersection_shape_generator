@@ -110,6 +110,16 @@ inline bool isYieldRightLane(const Connectivity& conn, const IntersectionInput& 
     return isYieldRightLane(conn.entry_lane_id, input);
 }
 
+/// 命中提右特例的端点必须在同一车道同时满足非机动车属性和 CON_NUM>0。
+/// 进入端或退出端任一满足即可；不能把一端的非机动车属性与另一端的提右标记拼接。
+inline bool hasYieldRightNonmotorEndpoint(
+    const Connectivity& conn, const IntersectionInput& input) {
+    return (isNonMotorLane(conn.entry_lane_id, input) &&
+            isYieldRightLane(conn.entry_lane_id, input)) ||
+           (isNonMotorLane(conn.exit_lane_id, input) &&
+            isYieldRightLane(conn.exit_lane_id, input));
+}
+
 /// 统计路口内机动车道的往返总数（所有车道组的机动车道数之和）
 inline int countMotorLanesTotalIntersection(const IntersectionInput& input) {
     int cnt = 0;
@@ -296,6 +306,7 @@ inline int countRightSideGroups(const Connectivity& conn, GroupRole role, const 
 }
 
 /// 两端非机动、直行、无任一端提右且周边右侧确定无组时，使用机动直行形态补骨干。
+/// 提右非机动车端点的直行/左转另按周边右侧途经组分流，不属于该骨干缝隙来源。
 /// 缺失组/车道、退化面或投影歧义不能被计数0当作“右侧空旷”的证明。
 inline bool usesMotorStraightBackboneGap(const Connectivity& conn, const IntersectionInput& input) {
     if (conn.motor_lane != MotorLaneType::NonMotorLane || conn.turn_type != ConnTurnType::Straight ||

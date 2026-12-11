@@ -616,13 +616,14 @@ bool isStraightLane(const IntersectionInput& input, const LaneId& lane_id) {
     return false;
 }
 
-/// 车道在路口侧的端点、行驶方向及其所属组角色。
-struct LaneDirectionSample {
+/// 横道骨干提取使用的车道端点、行驶方向及其所属组角色。
+/// 使用独立类型名，避免与 toolkits.cpp 中的车道方向样本产生跨编译单元 ODR 冲突。
+struct CrosswalkLaneDirectionSample {
     Vec2d point;
     Vec2d direction;
     GroupRole role;
 
-    LaneDirectionSample(const Vec2d& p, const Vec2d& d, GroupRole r)
+    CrosswalkLaneDirectionSample(const Vec2d& p, const Vec2d& d, GroupRole r)
         : point(p), direction(d), role(r) {}
 };
 
@@ -631,9 +632,9 @@ struct LaneDirectionSample {
 /// @param center 搜索中心点。
 /// @param straight_only 是否只保留参与直行连通关系的车道。
 /// @return 路口侧端点距离中心不超过 kLaneSearchRadius 的方向样本。
-std::vector<LaneDirectionSample> nearbyLaneDirections(
+std::vector<CrosswalkLaneDirectionSample> nearbyLaneDirections(
     const IntersectionInput& input, const Vec2d& center, bool straight_only) {
-    std::vector<LaneDirectionSample> result;
+    std::vector<CrosswalkLaneDirectionSample> result;
     for (const LaneGroup& group : input.lane_groups) {
         for (const LaneId& lane_id : group.lanes) {
             const Lane* lane = input.findLane(lane_id);
@@ -663,13 +664,13 @@ std::vector<LaneDirectionSample> nearbyLaneDirections(
 SpineGeometry crosswalkSpine(
     const Crosswalk& crosswalk, const IntersectionInput& input) {
     const Vec3d center3 = polygonCenter(crosswalk.geometry);
-    const std::vector<LaneDirectionSample> lanes =
+    const std::vector<CrosswalkLaneDirectionSample> lanes =
         nearbyLaneDirections(input, center3.xy(), true);
 
     std::vector<Vec2d> midpoints;
     std::vector<Vec2d> valid_lane_directions;
-    std::vector<LaneDirectionSample> valid_lane_samples;
-    for (const LaneDirectionSample& lane : lanes) {
+    std::vector<CrosswalkLaneDirectionSample> valid_lane_samples;
+    for (const CrosswalkLaneDirectionSample& lane : lanes) {
         if (lane.direction.norm() < 1e-10) continue;
         const std::vector<LineHit> hits = linePolygonHits(
             crosswalk.geometry, lane.point, lane.direction);
@@ -691,8 +692,8 @@ SpineGeometry crosswalkSpine(
     SpineGeometry result;
     if (!valid_lane_samples.empty()) {
         const auto reference = std::find_if(valid_lane_samples.begin(), valid_lane_samples.end(),
-            [](const LaneDirectionSample& sample) { return sample.role == GroupRole::Entry; });
-        const LaneDirectionSample& basis = reference == valid_lane_samples.end()
+            [](const CrosswalkLaneDirectionSample& sample) { return sample.role == GroupRole::Entry; });
+        const CrosswalkLaneDirectionSample& basis = reference == valid_lane_samples.end()
                                                 ? valid_lane_samples.front() : *reference;
         result.group_direction = basis.direction.normalized();
         result.group_role = basis.role;
@@ -738,12 +739,12 @@ SpineGeometry crosswalkSpine(
     if (!result.has_group_direction && dist(result.first, result.last) > kPointTolerance) {
         // T形路口支路可能没有直行连通，仍需按实际车道组方向定向；
         // 只接纳延长线横穿横道且与已提取骨干的垂向偏差不超过30度的候选，避免邻路误定向。
-        const std::vector<LaneDirectionSample> orientation_samples =
+        const std::vector<CrosswalkLaneDirectionSample> orientation_samples =
             nearbyLaneDirections(input, center3.xy(), false);
         const Vec2d spine_axis = (result.last.xy() - result.first.xy()).normalized();
-        const LaneDirectionSample* basis = nullptr;
+        const CrosswalkLaneDirectionSample* basis = nullptr;
         double nearest_distance = std::numeric_limits<double>::infinity();
-        for (const LaneDirectionSample& sample : orientation_samples) {
+        for (const CrosswalkLaneDirectionSample& sample : orientation_samples) {
             if (sample.direction.norm() < 1e-10) continue;
             if (!closeUndirected(rotLeft(sample.direction), spine_axis)) continue;
             const std::vector<LineHit> hits =
@@ -1265,13 +1266,14 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_inp
             // 获取安全岛中心与邻接人行横道骨干线最近的端点
             struct AdjacentEndpoint {
                 Vec3d point;
-                const Primitive* spine;
+                // 后续会向 primitives 追加安全岛骨干并可能触发扩容；复制来源值以保持引用稳定。
+                Primitive source_spine;
             };
             std::vector<AdjacentEndpoint> adjacent;
             for (const Primitive* spine : adjacent_spines) {
                 const Vec3d endpoint = dist(center, spine->first) <= dist(center, spine->last)
                                            ? spine->first : spine->last;
-                adjacent.push_back({endpoint, spine});
+                adjacent.push_back({endpoint, *spine});
             }
             // 连接岛中心与邻接人行横道的最近端点构成安全岛骨干线
             if (!adjacent.empty()) {
@@ -1279,16 +1281,16 @@ NonMotorBackbone NonMotorBackboneExtractor::run(const IntersectionInput& raw_inp
                     if (dist(center, adjacent[i].point) <= kPointTolerance) continue;
                     Vec3d first = center;
                     Vec3d last = adjacent[i].point;
-                    const bool reversed = orientBySourceSpine(first, last, *adjacent[i].spine);
+                    const bool reversed = orientBySourceSpine(first, last, adjacent[i].source_spine);
                     // 只有沿用平行对中点/投影作为安全岛中心时固定中心端点，避免主环平滑
                     // 将已经通过岛内及边界净距检查的中心位置再次移出安全区域。
                     logSpineWkt("安全岛骨干线", island.id, first, last);
                     primitives.push_back({"si_" + island.id + "_spine_" + std::to_string(i), island.id,
                                           NonMotorBackboneEdgeType::SafetyIslandSpine,
                                           first, last, reversed, !reversed,
-                                          adjacent[i].spine->group_direction,
-                                          adjacent[i].spine->group_role,
-                                          adjacent[i].spine->has_group_direction});
+                                          adjacent[i].source_spine.group_direction,
+                                          adjacent[i].source_spine.group_role,
+                                          adjacent[i].source_spine.has_group_direction});
                 }
                 continue;
             }

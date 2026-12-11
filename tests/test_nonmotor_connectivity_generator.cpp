@@ -610,7 +610,7 @@ TEST_CASE("right-turn intervening groups follow the counter-clockwise open inter
     CHECK(isg::interveningRightTurnGroups(degenerate.connectivities[0],degenerate).empty());
 }
 
-// 非提右外围直行走机动；任一端提右或右侧任一角色有组时仍按原直行规则分流。
+// 非提右外围直行走机动；提右端点仍要求右侧有途经组，任意角色的途经组均可准入。
 TEST_CASE("perimeter nonmotor straights reserve motor geometry while yield endpoints keep their routing",
           "[routing][straight-gap]") {
     using namespace isg;
@@ -621,13 +621,13 @@ TEST_CASE("perimeter nonmotor straights reserve motor geometry while yield endpo
         SafetyIsland island; island.geometry.outer={{1,1},{2,1},{2,2},{1,2}};
         input.safety_islands.push_back(island);
         CHECK(usesMotorStraightBackboneGap(c,input)==(!yield && entries+exits==0));
-        CHECK(ConnectivityMotorLogicFilter(input,true).connectivities.size()==size_t(!yield && entries+exits==0));
-        CHECK(ConnectivityMotorLogicFilter(input,false).connectivities.size()==size_t(yield || entries+exits>0));
+        CHECK(ConnectivityMotorLogicFilter(input,true).connectivities.size()==size_t(entries+exits==0));
+        CHECK(ConnectivityMotorLogicFilter(input,false).connectivities.size()==size_t(entries+exits>0));
         auto moved=input; transformRoutingLanes(moved,0.81,{400,-260});
         CHECK(usesMotorStraightBackboneGap(moved.connectivities[0],moved)==(!yield && entries+exits==0));
         auto exit_yield=input;exit_yield.lanes[1].attrs["CON_NUM"]="1";
         CHECK_FALSE(usesMotorStraightBackboneGap(exit_yield.connectivities[0],exit_yield));
-        CHECK(ConnectivityMotorLogicFilter(exit_yield,false).connectivities.size()==1);
+        CHECK(ConnectivityMotorLogicFilter(exit_yield,false).connectivities.size()==size_t(entries+exits>0));
         auto missing=input; missing.connectivities[0].enterGroupId="missing";
         CHECK_FALSE(usesMotorStraightBackboneGap(missing.connectivities[0],missing));
         auto mixed=input; mixed.lanes[0].motor_lane=MotorLaneType::MotorLane;
@@ -637,26 +637,32 @@ TEST_CASE("perimeter nonmotor straights reserve motor geometry while yield endpo
     }
 }
 
-// 提右优先条件必须同时落在同一端：非机动属性与提右标记不能分别从两端拼凑。
-TEST_CASE("straight routing accepts a yield-right nonmotor lane at either endpoint", "[routing][straight-yield]") {
+// 提右前提必须落在同一端；右侧有途经组才进入非机动，右侧无组按机动处理。
+TEST_CASE("straight yield-right routing requires a same-end nonmotor lane and a traversed group",
+          "[routing][straight-yield]") {
     for(bool entry_nm:{false,true}) for(bool exit_nm:{false,true})
         for(bool entry_yield:{false,true}) for(bool exit_yield:{false,true}) {
         INFO("entry nm/yield="<<entry_nm<<'/'<<entry_yield<<" exit="<<exit_nm<<'/'<<exit_yield);
-        auto input=rightTurnRoutingInput(0,0);
-        input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
-        input.lanes[0].motor_lane=entry_nm ? isg::MotorLaneType::NonMotorLane : isg::MotorLaneType::MotorLane;
-        input.lanes[1].motor_lane=exit_nm ? isg::MotorLaneType::NonMotorLane : isg::MotorLaneType::MotorLane;
-        if(entry_yield) input.lanes[0].attrs["CON_NUM"]="1";
-        if(exit_yield) input.lanes[1].attrs["CON_NUM"]="1";
-        const bool expected=entry_nm && exit_nm && (entry_yield || exit_yield);
-        // 两端都必须是非机动车道才允许提右直行采用非机动挂接。
-        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.size()==size_t(expected));
-        CHECK(isg::ConnectivityMotorLogicFilter(input,true).connectivities.size()==size_t(!expected));
-        CHECK(isg::isYieldRightLane(input.connectivities[0],input)==entry_yield);
-        CHECK(isg::isYieldRightLane(input.connectivities[0].exit_lane_id,input)==exit_yield);
+        auto no_group=rightTurnRoutingInput(0,0);
+        auto with_group=rightTurnRoutingInput(1,0);
+        for(auto* input:{&no_group,&with_group}) {
+            input->connectivities[0].turn_type=isg::ConnTurnType::Straight;
+            input->lanes[0].motor_lane=entry_nm ? isg::MotorLaneType::NonMotorLane : isg::MotorLaneType::MotorLane;
+            input->lanes[1].motor_lane=exit_nm ? isg::MotorLaneType::NonMotorLane : isg::MotorLaneType::MotorLane;
+            if(entry_yield) input->lanes[0].attrs["CON_NUM"]="1";
+            if(exit_yield) input->lanes[1].attrs["CON_NUM"]="1";
+        }
+        const bool qualifying=(entry_nm && entry_yield) || (exit_nm && exit_yield);
+        CHECK(isg::ConnectivityMotorLogicFilter(no_group,false).connectivities.empty());
+        CHECK(isg::ConnectivityMotorLogicFilter(no_group,true).connectivities.size()==1);
+        CHECK(isg::ConnectivityMotorLogicFilter(with_group,false).connectivities.size()==size_t(qualifying));
+        CHECK(isg::ConnectivityMotorLogicFilter(with_group,true).connectivities.size()==size_t(!qualifying));
+        CHECK(isg::hasYieldRightNonmotorEndpoint(with_group.connectivities[0],with_group)==qualifying);
+        CHECK(isg::isYieldRightLane(with_group.connectivities[0],with_group)==entry_yield);
+        CHECK(isg::isYieldRightLane(with_group.connectivities[0].exit_lane_id,with_group)==exit_yield);
         // 连通声明为机动车时仍优先走机动，不被端部非机动属性覆盖。
-        input.connectivities[0].motor_lane=isg::MotorLaneType::MotorLane;
-        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+        with_group.connectivities[0].motor_lane=isg::MotorLaneType::MotorLane;
+        CHECK(isg::ConnectivityMotorLogicFilter(with_group,false).connectivities.empty());
     }
     auto missing=rightTurnRoutingInput(0,0);
     missing.connectivities[0].turn_type=isg::ConnTurnType::Straight;
@@ -665,15 +671,41 @@ TEST_CASE("straight routing accepts a yield-right nonmotor lane at either endpoi
     CHECK(isg::ConnectivityMotorLogicFilter(missing,false).connectivities.empty());
 }
 
-TEST_CASE("straight yield-right priority precedes island gates and preserves ordinary routing", "[routing][straight-yield]") {
+TEST_CASE("left-turn yield-right routing uses the same right-side group rule",
+          "[routing][left-yield]") {
+    for(bool yield_entry:{true,false}) {
+        auto with_group=rightTurnRoutingInput(1,0);
+        auto no_group=rightTurnRoutingInput(0,0);
+        for(auto* input:{&with_group,&no_group}) {
+            input->connectivities[0].turn_type=isg::ConnTurnType::TurnLeft;
+            input->lanes[yield_entry?0:1].attrs["CON_NUM"]="2";
+        }
+        CHECK(isg::hasYieldRightNonmotorEndpoint(with_group.connectivities[0],with_group));
+        CHECK(isg::ConnectivityMotorLogicFilter(with_group,false).connectivities.size()==1);
+        CHECK(isg::ConnectivityMotorLogicFilter(with_group,true).connectivities.empty());
+        CHECK(isg::ConnectivityMotorLogicFilter(no_group,false).connectivities.empty());
+        CHECK(isg::ConnectivityMotorLogicFilter(no_group,true).connectivities.size()==1);
+
+        // 提右标记只落在机动车端时，不满足非机动车提右前提，即使右侧有组也走机动。
+        auto motor_yield=with_group;
+        motor_yield.lanes[yield_entry?1:0].attrs["CON_NUM"]="0";
+        motor_yield.lanes[yield_entry?0:1].motor_lane=isg::MotorLaneType::MotorLane;
+        CHECK_FALSE(isg::hasYieldRightNonmotorEndpoint(motor_yield.connectivities[0],motor_yield));
+        CHECK(isg::ConnectivityMotorLogicFilter(motor_yield,false).connectivities.empty());
+        CHECK(isg::ConnectivityMotorLogicFilter(motor_yield,true).connectivities.size()==1);
+    }
+}
+
+TEST_CASE("straight yield-right routing requires right-side groups before island gates", "[routing][straight-yield]") {
     for(bool qualifying_entry:{true,false}) {
         auto input=rightTurnRoutingInput(0,0);
         input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
         input.lanes[qualifying_entry ? 0 : 1].attrs["CON_NUM"]="1";
         isg::SafetyIsland distant; distant.geometry.outer={{100,100},{105,100},{105,105},{100,105}};
         input.safety_islands.push_back(distant);
-        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.size()==1);
-        // 任一端机动车时即使另一端提右，也不得送入非机动挂接。
+        CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+        CHECK(isg::ConnectivityMotorLogicFilter(input,true).connectivities.size()==1);
+        // 任一端机动车且右侧无组时仍按机动处理。
         auto mixed=input;mixed.lanes[qualifying_entry ? 1 : 0].motor_lane=isg::MotorLaneType::MotorLane;
         CHECK(isg::ConnectivityMotorLogicFilter(mixed,false).connectivities.empty());
         CHECK(isg::ConnectivityMotorLogicFilter(mixed,true).connectivities.size()==1);
@@ -700,7 +732,8 @@ TEST_CASE("straight yield-right priority precedes island gates and preserves ord
     CHECK(isg::ConnectivityMotorLogicFilter(ordinary,false).connectivities.empty());
 }
 
-TEST_CASE("216863072 straight yield-right routing includes connections 6 and 31", "[routing][straight-yield]") {
+TEST_CASE("216863072 yield-right routing includes straight 6/31 and left 13/19",
+          "[routing][yield-right-perimeter]") {
     const auto input=isg::IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216863072_100002096.json");
     const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
     const auto motor=isg::ConnectivityMotorLogicFilter(input,true);
@@ -713,13 +746,51 @@ TEST_CASE("216863072 straight yield-right routing includes connections 6 and 31"
     // 非机动声明和共享端部车道属性原样保留，由新优先条件负责选择生成器。
     CHECK(input.findLane("43192027")->motor_lane==isg::MotorLaneType::MotorLane);
     CHECK(input.findLane("43191717")->motor_lane==isg::MotorLaneType::MotorLane);
-    for(const auto* id:{"6","31"}) {
+    for(const auto* id:{"6","31","13","19"}) {
+        const auto connection=std::find_if(input.connectivities.begin(),input.connectivities.end(),
+            [&](const isg::Connectivity& c) {return c.id==id;});
+        REQUIRE(connection!=input.connectivities.end());
+        CHECK(isg::hasYieldRightNonmotorEndpoint(*connection,input));
+        const auto traversal=isg::rightSideGroupTraversal(*connection,input);
+        REQUIRE(traversal.valid);
+        CHECK_FALSE(traversal.groups.empty());
         const auto found=std::find_if(nonmotor.connectivities.begin(),nonmotor.connectivities.end(),
             [&](const isg::Connectivity& c) {return c.id==id;});
         REQUIRE(found!=nonmotor.connectivities.end());
         CHECK(found->motor_lane==isg::MotorLaneType::NonMotorLane);
-        CHECK(found->turn_type==isg::ConnTurnType::Straight);
+        if(id==std::string("6") || id==std::string("31"))
+            CHECK(found->turn_type==isg::ConnTurnType::Straight);
+        else CHECK(found->turn_type==isg::ConnTurnType::TurnLeft);
+
+        auto without_intervening_groups=input;
+        without_intervening_groups.lane_groups.erase(std::remove_if(
+            without_intervening_groups.lane_groups.begin(),without_intervening_groups.lane_groups.end(),
+            [&](const isg::LaneGroup& group) {
+                return group.id!=connection->enterGroupId && group.id!=connection->exitGroupId;
+            }),without_intervening_groups.lane_groups.end());
+        const auto no_group_connection=std::find_if(without_intervening_groups.connectivities.begin(),
+            without_intervening_groups.connectivities.end(),[&](const isg::Connectivity& c) {return c.id==id;});
+        REQUIRE(no_group_connection!=without_intervening_groups.connectivities.end());
+        CHECK(isg::rightSideGroupTraversal(*no_group_connection,without_intervening_groups).valid);
+        CHECK(isg::rightSideGroupTraversal(*no_group_connection,without_intervening_groups).groups.empty());
+        const auto no_group_nonmotor=isg::ConnectivityMotorLogicFilter(without_intervening_groups,false);
+        CHECK(std::none_of(no_group_nonmotor.connectivities.begin(),no_group_nonmotor.connectivities.end(),
+            [&](const isg::Connectivity& c) {return c.id==id;}));
+        const auto no_group_motor=isg::ConnectivityMotorLogicFilter(without_intervening_groups,true);
+        CHECK(std::any_of(no_group_motor.connectivities.begin(),no_group_motor.connectivities.end(),
+            [&](const isg::Connectivity& c) {return c.id==id;}));
     }
+}
+
+TEST_CASE("yield-right straight falls back to motor when perimeter order cannot be located",
+          "[routing][yield-right-perimeter]") {
+    auto input=rightTurnRoutingInput(1,0);
+    input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
+    input.lanes[0].attrs["CON_NUM"]="1";
+    input.area.geometry.outer={{0,0},{1,0}};
+    CHECK_FALSE(isg::rightSideGroupTraversal(input.connectivities[0],input).valid);
+    CHECK(isg::ConnectivityMotorLogicFilter(input,false).connectivities.empty());
+    CHECK(isg::ConnectivityMotorLogicFilter(input,true).connectivities.size()==1);
 }
 
 // 使用解析圆弧和独立线段距离检查形态；不能仅验证抽稀器自己的误差估计。
@@ -1426,13 +1497,18 @@ TEST_CASE("216863072 all effective nonmotor backbone segments are separated") {
     const auto input=isg::IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216863072_100002096.json");
     isg::NonMotorBackboneExtractor extractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug"); auto backbone=extractor.run(input);
     const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
+    const auto route_failures=isg::findNonMotorBackboneRouteFailures(nonmotor,backbone);
+    for(const auto* id:{"6","31","13","19"})
+        CHECK(std::none_of(route_failures.begin(),route_failures.end(),[&](const auto& failure) {
+            return failure.connectivity_id==id;
+        }));
     const auto started=std::chrono::steady_clock::now();
     const auto curves=isg::NonMotorConnectivityGenerator().generate(nonmotor,{},backbone);
     const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
     std::cout << "Layout generation: " << elapsed << " ms\n";
     CHECK(elapsed<15000);
     for (const auto& c:curves) std::cout << "Layout status " << c.id << " " << static_cast<int>(c.status) << " " << c.violation.reason << "\n";
-    // 任一端为提右非机动车道的直行6/31现在均进入非机动，原9条扩展为11条。
+    // 6/31直行与13/19左转均有提右非机动车端点及右侧途经组，非机动集合由9条扩展为11条。
     REQUIRE(curves.size()==11);
     for (const auto& curve : curves) {
         INFO("fixed lane endpoints: " << curve.id);
@@ -2425,8 +2501,9 @@ TEST_CASE("216784982 routed nonmotor subset satisfies final constraints", "[rout
     }
 }
 
-// 真实6/31参与全部11条路径的共同轨位分配，核验最终输出而非只检查过滤结果。
-TEST_CASE("216863072 yield-right straight attachments 6 and 31 satisfy final constraints", "[routing][straight-yield]") {
+// 真实6/31/13/19参与共同轨位分配；其他回归继续审查完整非机动集合。
+TEST_CASE("216863072 yield-right straight attachments 6 and 31 satisfy final constraints",
+          "[routing][straight-yield]") {
     const auto input=isg::IntersectionIO::loadFromFile(std::string(PROJECT_ROOT_DIR)+"/datas/216863072_100002096.json");
     const auto nonmotor=isg::ConnectivityMotorLogicFilter(input,false);
     auto backbone=isg::NonMotorBackboneExtractor(std::string(PROJECT_ROOT_DIR)+"/cmake-build-debug").run(input);
@@ -2459,7 +2536,7 @@ TEST_CASE("216863072 yield-right straight attachments 6 and 31 satisfy final con
 // 任一端提右的非机动直行进入生成器后，仍须验收空间、切向、固定形态和机动车占用。
 TEST_CASE("routed straight yield-right preserves generation constraints", "[routing][straight-yield]") {
     for(bool entry_yield:{true,false}) {
-        auto input=rightTurnRoutingInput(0,0);
+        auto input=rightTurnRoutingInput(1,0);
         input.connectivities[0].turn_type=isg::ConnTurnType::Straight;
         input.lanes[0].geometry.points={{-6,4,1},{-1,4,2}};
         input.lanes[1].geometry.points={{21,4,3},{26,4,4}};

@@ -757,8 +757,9 @@ TEST_CASE("110001175 anchored road gaps still reject barriers obstacles and fenc
     }
 }
 
-// 验证横道骨干线根据附近直行车道射线确定中心，并裁剪到横道边界。
-TEST_CASE("NonMotorBackboneExtractor builds a crosswalk spine from straight rays") {
+// 回归覆盖 toolkits 与提取器共同链接时的车道方向样本类型隔离，并核对射线定向结果。
+TEST_CASE("NonMotorBackboneExtractor builds a crosswalk spine from straight rays",
+          "[crosswalk][odr-regression]") {
     isg::IntersectionInput input;
     input.id = "crosswalk";
     addStraightPair(input, "e_left", "x_left", -1.0);
@@ -1900,8 +1901,9 @@ TEST_CASE("NonMotorBackboneExtractor keeps farther crosswalk beyond one meter ga
                         }) == 2);
 }
 
-// 验证相互分离的三个邻接横道不会被两两过滤，并分别保留含安全岛来源的骨干边。
-TEST_CASE("NonMotorBackboneExtractor keeps separated adjacent crosswalk candidates") {
+// 四条分离横道使安全岛骨干追加期间触发 primitives 扩容；来源几何必须保持有效并逐条保留。
+TEST_CASE("NonMotorBackboneExtractor keeps separated adjacent crosswalk candidates across growth",
+          "[island][lifetime-regression]") {
     isg::IntersectionInput input;
     input.id = "keep_separated_candidates";
     isg::SafetyIsland island;
@@ -1921,12 +1923,16 @@ TEST_CASE("NonMotorBackboneExtractor keeps separated adjacent crosswalk candidat
     upper.id = "upper";
     upper.geometry = rectangle(-0.2, 1.5, 0.2, 3.0);
     input.crosswalks.push_back(upper);
+    isg::Crosswalk lower;
+    lower.id = "lower";
+    lower.geometry = rectangle(-0.2, -3.0, 0.2, -1.5);
+    input.crosswalks.push_back(lower);
 
     const auto backbone = isg::NonMotorBackboneExtractor().run(input);
     CHECK(std::count_if(backbone.edges.begin(), backbone.edges.end(),
                         [](const isg::NonMotorBackboneEdge& edge) {
                             return edge.id.find("si_island_spine") != std::string::npos;
-                        }) == 3);
+                        }) == 4);
 }
 
 // 验证两条近似平行横道的延长交点在岛内时，中心逻辑保留且浅角公共端点合并为 Composite。

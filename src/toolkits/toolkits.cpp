@@ -394,18 +394,19 @@ namespace isg {
     //        右侧无组（含有提右端）或无法定位时走机动，生成阶段继续执行原有空间约束。
     //     C. 直行非机动：
     //        外围优先：两端非机动、任一端均非提右且右侧无任何进/出组时走机动，其形态参与骨干补缝
-    //        C0. 其余直行任一端为提右非机动车道时优先走非机动，不受C1～C5限制
+    //        C0. 任一端是提右非机动车道时，右侧途经有组走非机动；无组或无法定位走机动
     //        C1. 其余直行：任一端不是非机动车道
     //        C2. 右侧组数门槛当前屏蔽；右侧组统一按路口周边逆时针开区间统计
     //        C3. 无安全岛
     //        C4. 安全岛距进入端点 > island_max_dist（Q4，默认40m）
     //        C5. 安全岛不可穿（穿行通道内点到RoadEdge < 0.9m）
     //     D. 左转非机动：
+    //        任一端是提右非机动车道时，按右侧途经组分流；无组或无法定位走机动
     //        D1. 进入组仅2车道（1机+1非机）且路口机动车道往返总数≤2（特殊情况F）
     //        D3. 其他左转（进入非机动但安全岛不可穿时）
     //     E. 掉头非机动：路口无安全岛 且 进入机动退出非机动（H）
     //
-    //   非机动候选包括进入机动、退出非机动、非提右的普通左转（G）。
+    //   非机动候选包括右侧有途经组的提右端点直行/左转，以及进入机动、退出非机动、非提右的普通左转（G）。
     //   直行/左转候选由顶层先作严格骨干预检，成功后交给非机动生成器，失败才回退机动。
     // ─────────────────────────────────────────────────────────────────────────
     IntersectionInput ConnectivityMotorLogicFilter(const IntersectionInput& raw_input, bool is_motorlogic) {
@@ -431,8 +432,25 @@ namespace isg {
             Vec2d entry_pt  = input.entryPtDir(conn.entry_lane_id).first;
             Vec2d entry_dir = input.entryPtDir(conn.entry_lane_id).second;
 
+            // 提右特例只由同一端的“非机动车属性 + CON_NUM>0”触发。直行/左转仅当
+            // 进入至退出的周边右侧开区间包含其它组时走非机动；右侧为空或无法定位时走机动。
+            // 该分支允许另一端为机动车道，保留其后续适用的机非净距检查。
+            if ((conn.turn_type == ConnTurnType::Straight ||
+                 conn.turn_type == ConnTurnType::TurnLeft) &&
+                hasYieldRightNonmotorEndpoint(conn, input)) {
+                if (conn.turn_type == ConnTurnType::TurnLeft) {
+                    const LaneGroup* entry_group = input.findGroup(conn.enterGroupId);
+                    if (entry_group && entry_group->lanes.size() == 2 &&
+                        countNonMotorLanesInGroup(conn.enterGroupId, input) == 1 &&
+                        countMotorLanesTotalIntersection(input) <= 2)
+                        return true;  // 保留原小路口D1机动优先规则。
+                }
+                const auto traversal = rightSideGroupTraversal(conn, input);
+                return !traversal.valid || traversal.groups.empty();
+            }
+
             // 非机动挂接的入口、出口必须都连接非机动车道。
-            // 混合端属性或任一机动车端一律留在机动逻辑，不能因转向/提右规则例外接管。
+            // 除上述提右端点且右侧有途经组的直行/左转外，混合端属性仍留在机动逻辑。
             if (!entry_is_nonmotor || !exit_is_nonmotor) return true;
 
             // B. 按路口周边顺序识别真实右侧途经组，有组即沿非机动骨干挂接，不再要求提右。
@@ -444,12 +462,8 @@ namespace isg {
 
             // ── 直行非机动 ──────────────────────────────────────────────────
             if (conn.turn_type == ConnTurnType::Straight) {
-                // 非提右外围直行先按机动生成，其有效段供骨干补缝；提右仍沿用C0及原安全岛规则。
+                // 非提右外围直行先按机动生成，其有效段供骨干补缝。
                 if (usesMotorStraightBackboneGap(conn,input)) return true;
-                // C0. 任一端同时满足非机动属性和CON_NUM>0提右标记，即按非机动骨干挂接；
-                // 两个条件必须落在同一车道，不把机动端的提右标记借给另一端。
-                if ((entry_is_nonmotor && isYieldRightLane(conn.entry_lane_id, input)) ||
-                    (exit_is_nonmotor && isYieldRightLane(conn.exit_lane_id, input))) return false;
                 // C1. 无上述优先条件时，任一端不是非机动车道仍按机动处理。
                 if (!entry_is_nonmotor || !exit_is_nonmotor) return true;
                 // C2. 右侧进入组≥2 OR 退出组≥2，此条件暂且屏蔽
